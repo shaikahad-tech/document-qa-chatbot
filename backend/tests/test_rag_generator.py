@@ -334,3 +334,37 @@ def test_stream_reports_usage_and_the_same_answer() -> None:
 
     assert streamed == expected.text
     assert generator.last_usage.prompt_tokens == expected.usage.prompt_tokens
+
+
+# --------------------------------------------------------------------------- #
+# 8. fragments must not rescue an unanswerable question
+# --------------------------------------------------------------------------- #
+def test_a_footnote_fragment_is_not_a_candidate_sentence() -> None:
+    """A 2-token fragment carries query terms by coincidence.
+
+    Regression: "[14] Cf." was selected as a sentence, which matched "14" in
+    "carbon-14" and pushed coverage from 0.25 to exactly 0.50 - clearing the
+    floor, so an out-of-scope question was answered confidently.
+    """
+    from app.rag.generator import _has_words
+
+    assert _has_words("This applies also to everyday life.") is True
+    assert _has_words("[14] Cf.") is False
+    assert _has_words("p. 27") is False
+    # a markdown row has no 3+ letter word, so the caller must keep rows
+    # separately rather than dropping them here
+    assert _has_words("| Starter | Growth | Enterprise |") is True
+
+
+def test_an_out_of_scope_question_is_refused_even_when_a_word_coincides() -> None:
+    contexts = [
+        _context(
+            "This applies not only to scientific description, but also to "
+            "everyday life. [14] Cf. the remarks in the appendix.",
+            0.28,
+        )
+    ]
+
+    answer = ExtractiveGenerator().generate("What is the half-life of carbon-14?", contexts)
+
+    assert answer.text == REFUSAL

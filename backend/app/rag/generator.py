@@ -298,6 +298,12 @@ class ExtractiveGenerator:
             for position, sentence in enumerate(units):
                 if _is_table_scaffolding(units, position):
                     continue
+                if not _has_words(sentence):
+                    # "[14] Cf." and "p. 27" are fragments, not statements.
+                    # They carry query terms by coincidence (a footnote number
+                    # matching "14" in "carbon-14") and inflate coverage enough
+                    # to defeat the refusal check.
+                    continue
                 terms = _terms(sentence)
                 if terms:
                     candidates.append((context_index, position, sentence, terms))
@@ -441,6 +447,11 @@ def _coverage(question: str, answer: str) -> float:
     if not query_terms:
         return 0.0
     return len(query_terms & _terms(answer)) / len(query_terms)
+
+
+def _has_words(sentence: str) -> bool:
+    """True when a candidate unit contains a real word (3+ letters)."""
+    return any(len(token) >= 3 and token.isalpha() for token in _TOKEN_RE.findall(sentence.lower()))
 
 
 def _missing_answer_type(question: str, answer: str) -> str:
