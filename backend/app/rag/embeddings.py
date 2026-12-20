@@ -17,8 +17,14 @@ guaranteeing **L2-normalised vectors of exactly ``dim`` floats**:
 ``FallbackEmbedder``
     Wraps ``GeminiEmbedder`` and permanently degrades to ``HashingEmbedder``
     after the first failure. The hashing fallback is constructed with the
-    **same** ``dim`` as the primary: switching dimensionality mid-index would
-    make every previously stored vector incomparable.
+    **same** ``dim`` as the primary, but equal dimensionality is *not* what
+    makes two vectors comparable: hashing buckets and Gemini embeddings are
+    two unrelated vector spaces that happen to share a length, so a cosine
+    between one of each is meaningless. Every embedder therefore names its
+    space (:attr:`GeminiEmbedder.space`, :attr:`HashingEmbedder.space`), and
+    the wrapper refuses to emit vectors from a second space once it has
+    already handed out vectors from the first: a mid-index switch is a silent
+    corruption, an ``EmbeddingError`` is not (re-ingest to recover).
 """
 
 from __future__ import annotations
@@ -58,7 +64,16 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 class EmbeddingError(RuntimeError):
-    """Raised when an embedding provider fails permanently."""
+    """Raised when an embedding provider fails permanently.
+
+    ``status`` is the HTTP status that ended the attempt loop, when there was
+    one: ``400``-class refusals are the signal that a *batch* request is not
+    acceptable and the same texts must be sent one at a time.
+    """
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 @runtime_checkable
@@ -111,6 +126,22 @@ def _backoff_seconds(attempt: int) -> float:
     return BACKOFF_BASE_SECONDS * (2**attempt)
 
 
+def _space_of(embedder: Any, default: str) -> str:
+    """The vector space ``embedder`` produces, or ``default`` when unnamed."""
+    space = getattr(embedder, "space", "")
+    return str(space) if space else default
+
+
+def _is_client_refusal(exc: EmbeddingError) -> bool:
+    """True when the provider rejected the request itself (4xx, not rate limiting).
+
+    A refused *batch* is worth retrying one text at a time; a 429 or a 5xx is
+    not, because the same texts would be refused again N times over.
+    """
+    status = getattr(exc, "status", None)
+    return status is not None and 400 <= int(status) < 500 and int(status) != 429
+
+
 # --------------------------------------------------------------------------- #
 # Gemini
 # --------------------------------------------------------------------------- #
@@ -142,6 +173,11 @@ class GeminiEmbedder:
         self.base_url = base_url.rstrip("/")
         self._client = client
         self._owns_client = client is None
+
+    @property
+    def space(self) -> str:
+        """Identity of the vector space: changing it invalidates every stored vector."""
+        return f"gemini:{self.model}:{self.dim}"
 
     # -- protocol ---------------------------------------------------------- #
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
@@ -189,10 +225,25 @@ class GeminiEmbedder:
         """Embed one batch; falls back to per-text calls if the batch is refused."""
         if len(texts) == 1:
             return [self._embed_one(texts[0])]
-        payload = self._request(
-            {"requests": [self._body(text) for text in texts]},
-            endpoint=self._batch_endpoint,
-        )
+        try:
+            payload = self._request(
+                {"requests": [self._body(text) for text in texts]},
+                endpoint=self._batch_endpoint,
+            )
+        except EmbeddingError as exc:
+            if not _is_client_refusal(exc):
+                raise
+            # The batch endpoint refused the request itself (too many requests
+            # in one body, an unsupported model, a payload the API will not
+            # accept). The per-text endpoint still works, and returning
+            # nothing would fail an ingestion that has an obvious way out.
+            logger.warning(
+                "batchEmbedContents refused (%s); falling back to per-text requests for %d "
+                "text(s)",
+                exc,
+                len(texts),
+            )
+            return [self._embed_one(text) for text in texts]
         embeddings = payload.get("embeddings") if isinstance(payload, dict) else None
         if not isinstance(embeddings, list) or len(embeddings) != len(texts):
             logger.warning(
@@ -219,6 +270,7 @@ class GeminiEmbedder:
             "Content-Type": "application/json",
         }
         last_error: str = "unknown error"
+        last_status: int | None = None
         for attempt in range(self.max_attempts):
             try:
                 client = self._ensure_client()
@@ -246,6 +298,7 @@ class GeminiEmbedder:
                     raise EmbeddingError(f"invalid JSON from embedContent: {exc}") from exc
 
             last_error = f"HTTP {status}: {_truncate(getattr(response, 'text', ''))}"
+            last_status = status or None
             if status in RETRYABLE_STATUS and attempt + 1 < self.max_attempts:
                 delay = _backoff_seconds(attempt)
                 logger.warning(
@@ -259,7 +312,7 @@ class GeminiEmbedder:
                 continue
             break
 
-        raise EmbeddingError(f"embedContent failed: {last_error}")
+        raise EmbeddingError(f"embedContent failed: {last_error}", status=last_status)
 
     def _ensure_client(self) -> Any:
         if self._client is None:
@@ -325,6 +378,12 @@ class HashingEmbedder:
         self._token_weight = 1.0
         self._ngram_weight = 0.35
 
+    @property
+    def space(self) -> str:
+        """Identity of the vector space: hashing buckets, not embeddings."""
+        grams = ",".join(str(size) for size in self.ngram_sizes)
+        return f"hashing:{self.dim}:{grams}"
+
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         return [self._vector(text) for text in texts]
 
@@ -372,8 +431,23 @@ def _char_ngrams(token: str, size: int) -> list[str]:
 class FallbackEmbedder:
     """Use Gemini, degrade permanently to hashing on the first failure.
 
-    ``dim`` is identical on both sides by construction, so vectors produced
-    before and after the switch stay comparable inside one index.
+    ``dim`` is identical on both sides by construction, but that only keeps the
+    *lengths* equal: the two backends occupy unrelated vector spaces, so a
+    query vector from one is not comparable with a document vector from the
+    other. The wrapper therefore tracks which space it has handed out document
+    vectors in, and once that is the primary's space it refuses (with
+    :class:`EmbeddingError`) to hand out vectors from the fallback's space:
+    a cosine across the two spaces is noise, and noise in a retrieval index is
+    worse than an error that says to re-ingest.
+
+    Degrading *before* any document vector exists (the usual case: the key is
+    missing or the provider is down at start-up) stays a plain availability
+    fallback, because then the index only ever contains one space.
+
+    The record is per process: vectors persisted by an earlier run are not
+    visible here, so the guard cannot see a switch that happened across a
+    restart. ``space`` is reported alongside the embedder name for exactly that
+    reason -- compare it before trusting an old index.
     """
 
     def __init__(
@@ -390,9 +464,32 @@ class FallbackEmbedder:
         self._fallback = fallback or HashingEmbedder(dim=target_dim)
         if getattr(self._fallback, "dim", target_dim) != target_dim:
             raise ValueError("fallback embedder must have the same dim as the primary")
+        self._primary_space = _space_of(
+            primary, f"{getattr(primary, 'name', 'primary')}:{target_dim}"
+        )
+        self._fallback_space = _space_of(
+            self._fallback, f"{getattr(self._fallback, 'name', 'fallback')}:{target_dim}"
+        )
+        #: The space document vectors have been handed out in, if any.
+        self._document_space: str | None = None
+        self._space_changed = False
         self._degraded = False
         self._warned = False
         self.model = getattr(primary, "model", "")
+
+    @property
+    def space(self) -> str:
+        """The vector space vectors are being produced in right now."""
+        return self._fallback_space if self._degraded else self._primary_space
+
+    @property
+    def primary_space(self) -> str:
+        return self._primary_space
+
+    @property
+    def space_changed(self) -> bool:
+        """True once the fallback would emit vectors into a foreign index."""
+        return self._space_changed
 
     @property
     def name(self) -> str:
@@ -407,25 +504,49 @@ class FallbackEmbedder:
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
+        self._reject_a_space_switch()
         if self._degraded:
-            return self._fallback.embed_documents(texts)
+            vectors = self._fallback.embed_documents(texts)
+            self._note_document_space(self._fallback_space)
+            return vectors
         try:
-            vectors = self._primary.embed_documents(texts)
-            return self._coerce(vectors, len(texts))
+            vectors = self._coerce(self._primary.embed_documents(texts), len(texts))
         except Exception as exc:
             self._degrade(exc)
-            return self._fallback.embed_documents(texts)
+            self._reject_a_space_switch()
+            vectors = self._fallback.embed_documents(texts)
+            self._note_document_space(self._fallback_space)
+            return vectors
+        self._note_document_space(self._primary_space)
+        return vectors
 
     def embed_query(self, text: str) -> list[float]:
+        self._reject_a_space_switch()
         if self._degraded:
             return self._fallback.embed_query(text)
         try:
             return self._coerce([self._primary.embed_query(text)], 1)[0]
         except Exception as exc:
             self._degrade(exc)
+            self._reject_a_space_switch()
             return self._fallback.embed_query(text)
 
     # -- internals --------------------------------------------------------- #
+    def _note_document_space(self, space: str) -> None:
+        if self._document_space is None:
+            self._document_space = space
+
+    def _reject_a_space_switch(self) -> None:
+        """Refuse to mix vector spaces inside one index."""
+        if not self._space_changed:
+            return
+        raise EmbeddingError(
+            "vector space changed mid-index: the documents in this index were embedded "
+            f"in {self._document_space!r}, but this embedder now produces "
+            f"{self._fallback_space!r}. Re-ingest the corpus (or restore the provider) "
+            "before embedding or querying again."
+        )
+
     def _coerce(self, vectors: list[list[float]], expected: int) -> list[list[float]]:
         """Guarantee count and dimensionality even if the provider misbehaves."""
         if len(vectors) != expected:
@@ -436,6 +557,21 @@ class FallbackEmbedder:
 
     def _degrade(self, exc: Exception) -> None:
         self._degraded = True
+        if self._document_space == self._primary_space:
+            # Document vectors from the primary space are already in the index;
+            # the fallback cannot answer for them without corrupting scores.
+            self._space_changed = True
+            logger.error(
+                "embedding provider failed after the corpus was embedded in %r; the "
+                "hashing fallback (%r) is a different vector space, so it will not be "
+                "used: re-ingest the corpus to continue (%s: %s)",
+                self._primary_space,
+                self._fallback_space,
+                type(exc).__name__,
+                exc,
+            )
+            self._warned = True
+            return
         if not self._warned:
             self._warned = True
             logger.warning(

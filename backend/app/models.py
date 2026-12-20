@@ -39,6 +39,9 @@ class DocumentMeta(BaseModel):
     created_at: datetime = Field(default_factory=_now)
     source: str = "upload"
     status: Literal["ready", "processing", "failed"] = "ready"
+    #: True when the bytes matched an already-indexed document and nothing new
+    #: was written. The record returned is the existing one.
+    duplicate: bool = False
 
 
 class DocumentList(BaseModel):
