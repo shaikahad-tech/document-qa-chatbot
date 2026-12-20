@@ -141,3 +141,64 @@ advisories against four of them:
 `pypdf` is the PDF parser on the untrusted-input path, so that row matters most. CI does **not**
 gate on `pip-audit`: on this pin set the step fails, and the fix is a dependency bump, not a
 code change. Treat the table as a to-do, not as an accepted risk.
+
+---
+
+# Third round: ten fixers, one per area
+
+The remaining Major and Minor findings from all ten audits were assigned to ten
+fixers, each owning a disjoint set of files. Everything below is now fixed and
+pinned by a test that fails on the previous code. **589 tests** (from 382).
+
+**Answer path.** Citation markers are parsed with one grammar shared by the parser and the
+UI — `[1,]`, `[,1]`, `[1;2]`, `[1-3]`, `[0x1]` and `[1, 5-9]` are all resolved rather than
+surviving unvalidated, and a note says exactly what changed. Answers are capped at 20,000
+characters. `finishReason` is inspected: `MAX_TOKENS` marks the answer truncated, `SAFETY`
+and `blockReason` return the refusal. A stream that ends with no text degrades to the
+extractive engine instead of yielding nothing, a mid-stream drop is flagged truncated, a
+5,000-word sentence can no longer become a 30 KB "grounded" answer, and `Retry-After` is
+honoured (capped at 10 s).
+
+**Retrieval and budget.** Truncation backs off to a boundary and never leaves a dangling
+`[`, a lower-ranked context can no longer displace a better one, `rerank` cannot invert on
+negative scores, `coverage` counts short identifiers (`AI`, `5G`, `Q4`), and the cache key
+carries the clamped `top_k` plus the settings that change the answer.
+
+**Storage.** A search re-validates against the live corpus version, so an in-flight read
+never returns a chunk id a completed delete removed (measured: 66 stale results in 77
+searches → 0 in 87). The version counter self-heals, a failed insert leaves the caller's
+chunks untouched, `stored_path` is absolute, `min_score` compares in float64, a dimension
+change warns instead of silently changing what a cosine means, and a read-only database
+fails with an actionable message rather than a raw `OperationalError`.
+
+**Loading.** DOCX tables, PDF page numbers, HTML block text, markdown headings, encoding
+(BOM and binary detection), MIME normalisation, zero-width pages, and a startup sweep for
+blobs orphaned by a crash.
+
+**Serving.** No mutating redirects on a trailing slash, strict request models, paginated
+history, a guaranteed `done` frame on every stream path, lazy conversation creation (no
+orphans from an abandoned stream), cached health counts invalidated on write, ingest moved
+to a worker process (event-loop lag 128 ms → 4.5 ms on a 7 MB upload), fail-fast startup
+when the container cannot be built, and a graceful-shutdown timeout that the *container*
+actually receives.
+
+**Client.** Token-less `done` frames are used instead of re-POSTing, the drawer is modal
+with `inert` and a focus trap, light-theme contrast went from 3.48–3.51:1 (failing AA) to
+4.95–5.35:1, and `aria-live` no longer rebuilds the subtree per token.
+
+## Still open, stated rather than hidden
+
+- **No authentication or tenancy.** `GET /api/conversations` lists every conversation and
+  any id can be read. A test now pins that behaviour deliberately, so it fails the moment
+  owner scoping lands. Do not expose this publicly without an authenticating proxy.
+- **The offline extractive engine cannot refuse a semantically off-topic question.**
+  Answerable questions score 0.26–0.59 cosine, unanswerable 0.11–0.39 — the ranges overlap,
+  so no threshold separates them. Three heuristics were tried and reverted. The LLM path
+  refuses correctly.
+- **A cached health count can lag a write made by another process** by up to the 2 s TTL;
+  the corpus itself is fresh immediately.
+- **Uploads serialise behind one ingest worker** (bounded memory, +2–4% wall time).
+- **`Usage.to_dict()` keeps four keys on the wire.** The cost breakdown
+  (`cached_tokens`, `reasoning_tokens`, `prompt_tokens_details`) exists on the object for
+  callers that need it, but adding it to the payload would change the documented shape for
+  every client.

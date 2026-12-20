@@ -378,6 +378,7 @@ def test_endpoints_use_the_container_from_app_state(tmp_path: Path) -> None:
         generator=SimpleNamespace(model="fake-model"),
         pipeline=SimpleNamespace(),
         ingestor=SimpleNamespace(),
+        health_counts=lambda: (0, 0),
     )
 
     with TestClient(app, raise_server_exceptions=False) as client:

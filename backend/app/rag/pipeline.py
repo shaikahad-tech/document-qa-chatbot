@@ -156,6 +156,7 @@ class RAGPipeline:
             self.store.corpus_version(),
             self.settings.top_k if top_k is None else top_k,
             float(self.settings.min_score),
+            settings=self.settings,
         )
         cached = self.cache.get(cache_key)
         if cached is not None:
@@ -219,7 +220,7 @@ class RAGPipeline:
             usage=usage,
             grounded=grounded,
             refused=refused,
-            degraded=generated.degraded,
+            degraded=bool(generated.degraded or getattr(generated, "truncated", False)),
             notes=notes,
             debug=debug,
         )
@@ -247,7 +248,46 @@ class RAGPipeline:
         top_k: int | None = None,
         conversation_id: str | None = None,
     ) -> Iterator[dict]:
-        """Yield ``citations`` -> ``token``* -> ``done`` events."""
+        """Yield ``citations`` -> ``token``* -> ``done``, always ending with ``done``.
+
+        The frame order is part of the contract: a client closes its spinner on
+        the ``done`` frame, so a stream that produced no events at all -- a stub
+        or injected generator, or a future early return -- still has to be
+        terminated with one rather than left hanging.
+        """
+        started = time.perf_counter()
+        completed = False
+        for event in self._stream_events(
+            question,
+            document_ids=document_ids,
+            top_k=top_k,
+            conversation_id=conversation_id,
+        ):
+            if event.get("type") == "done":
+                completed = True
+            yield event
+        if not completed:
+            logger.warning("the answer stream produced no done frame; emitting an empty one")
+            yield {
+                "type": "done",
+                "answer": "",
+                "grounded": False,
+                "refused": True,
+                "degraded": False,
+                "usage": Usage(model=self._generator_model()).to_dict(),
+                "message_id": "",
+                "conversation_id": conversation_id or "",
+                "latency_ms": _elapsed_ms(started),
+            }
+
+    def _stream_events(
+        self,
+        question: str,
+        document_ids: list[str] | None = None,
+        top_k: int | None = None,
+        conversation_id: str | None = None,
+    ) -> Iterator[dict]:
+        """The events of one streamed turn, before the ``done`` guarantee."""
         started = time.perf_counter()
         clean_question = self._clean_question(question)
 
@@ -414,8 +454,14 @@ class RAGPipeline:
             )
 
     def _below_floor(self, contexts: list[RetrievedChunk]) -> bool:
+        """True when nothing reached the floor.
+
+        Strictly ``<``: the retriever keeps ``score >= min_score`` and the
+        guardrail floors inclusively, so a context scoring exactly ``min_score``
+        is usable. With ``<=`` here it was retrieved and then refused.
+        """
         best = max((context.score for context in contexts), default=0.0)
-        return best <= float(self.settings.min_score)
+        return best < float(self.settings.min_score)
 
     def _generator_model(self) -> str:
         return str(getattr(self.generator, "model", "") or "")

@@ -432,6 +432,94 @@ def test_stream_handles_a_generator_exception(tmp_path: Path) -> None:
     assert streamed  # extractive fallback filled the gap
 
 
+def test_a_stream_that_yields_nothing_still_ends_with_done(tmp_path: Path) -> None:
+    """An empty stream still owes the client a terminal ``done`` frame."""
+    generator = FakeGenerator("unused")
+    pipeline, store, _unused = _pipeline(tmp_path, generator, [_context()])
+
+    class SilentPipeline(RAGPipeline):
+        """Stands in for a generator that produced no events at all."""
+
+        def _stream_events(
+            self,
+            question: str,
+            document_ids: list[str] | None = None,
+            top_k: int | None = None,
+            conversation_id: str | None = None,
+        ) -> Iterator[dict]:
+            return iter(())
+
+    silent = SilentPipeline(
+        retriever=pipeline.retriever,
+        generator=generator,
+        store=store,
+        settings=pipeline.settings,
+    )
+
+    events = list(silent.stream_answer(QUESTION))
+
+    assert [event["type"] for event in events] == ["done"]
+    done = events[0]
+    assert done["answer"] == ""
+    assert done["refused"] is True
+    assert done["grounded"] is False
+    assert done["message_id"] == ""
+    assert isinstance(done["latency_ms"], int)
+    # Same keys as a real done frame, so a client needs no special case.
+    assert set(done) == {
+        "type",
+        "answer",
+        "grounded",
+        "refused",
+        "degraded",
+        "usage",
+        "message_id",
+        "conversation_id",
+        "latency_ms",
+    }
+
+
+def test_a_stream_that_omits_done_gets_one_appended(tmp_path: Path) -> None:
+    """Tokens without a ``done`` are still terminated by one."""
+    generator = FakeGenerator("unused")
+    pipeline, store, _unused = _pipeline(tmp_path, generator, [_context()])
+
+    class TruncatedPipeline(RAGPipeline):
+        def _stream_events(
+            self,
+            question: str,
+            document_ids: list[str] | None = None,
+            top_k: int | None = None,
+            conversation_id: str | None = None,
+        ) -> Iterator[dict]:
+            yield {"type": "citations", "citations": []}
+            yield {"type": "token", "text": "half an ans"}
+
+    truncated = TruncatedPipeline(
+        retriever=pipeline.retriever,
+        generator=generator,
+        store=store,
+        settings=pipeline.settings,
+    )
+
+    events = list(truncated.stream_answer(QUESTION, conversation_id="conv-1"))
+
+    assert [event["type"] for event in events] == ["citations", "token", "done"]
+    assert events[-1]["conversation_id"] == "conv-1"
+
+
+def test_a_complete_stream_ends_with_exactly_one_done(tmp_path: Path) -> None:
+    """The guarantee must not add a second terminal frame to a normal stream."""
+    pipeline, _store, _ = _pipeline(
+        tmp_path, FakeGenerator("The speed of light is constant [1]."), [_context()]
+    )
+
+    events = _collect(pipeline)
+
+    assert [event["type"] for event in events].count("done") == 1
+    assert events[-1]["type"] == "done"
+
+
 # --------------------------------------------------------------------------- #
 # guardrails (exercised through the pipeline, plus direct units)
 # --------------------------------------------------------------------------- #

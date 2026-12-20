@@ -187,7 +187,7 @@ backend/app/
   rag/             loaders, chunker, embeddings, store, retriever, rerank,
                    safety, budget, prompt, generator, guardrails, pipeline
 frontend/          single-page chat UI (no build step)
-backend/tests/     unit + API + end-to-end tests (382, all offline)
+backend/tests/     unit + API + end-to-end tests (589, all offline)
 eval/              golden Q&A set and the evaluation runner
 scripts/           CLI ingestion + evaluation
 data/samples/      bundled sample documents (Relativity, product handbook)

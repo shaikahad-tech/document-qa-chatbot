@@ -132,6 +132,10 @@ class RequestContextMiddleware:
                 headers = list(message.get("headers") or [])
                 headers.append((REQUEST_ID_HEADER.lower().encode(), request_id.encode()))
                 message["headers"] = headers
+            elif message.get("type") == "http.response.body":
+                # Only used to make an abandoned stream observable: how much of
+                # the answer did the client actually receive?
+                status["sent"] = status.get("sent", 0) + len(message.get("body") or b"")
             await send(message)
 
         # A JSON body has no natural cap; the upload route enforces its own.
@@ -146,7 +150,7 @@ class RequestContextMiddleware:
             except ValueError:
                 declared = 0
             if declared > MAX_JSON_BODY_BYTES:
-                await _too_large(scope, receive, send_wrapper)
+                await _too_large(scope, receive, send)
                 return
 
             received = 0
@@ -180,6 +184,21 @@ class RequestContextMiddleware:
             logger.warning("client stalled mid-body on %r; abandoning", scope.get("path"))
             if status.get("code") is None:
                 await _too_slow(scope, receive, send_wrapper)
+        except asyncio.CancelledError:
+            # uvicorn cancels the response task when the client goes away, so a
+            # disconnect surfaces here as a cancellation -- the stream
+            # generator's ``GeneratorExit`` branch never runs, which is why
+            # abandoned streams used to be invisible in the logs.
+            logger.info(
+                "client disconnected: %s %r after %.1f ms (%d response bytes sent; "
+                "client went away or the server is shutting down) id=%s",
+                scope.get("method"),
+                scope.get("path"),
+                (time.perf_counter() - started) * 1000,
+                status.get("sent", 0),
+                request_id,
+            )
+            raise
         except Exception:
             logger.exception(
                 "request failed id=%s method=%s path=%r duration_ms=%.1f",
@@ -199,21 +218,74 @@ class RequestContextMiddleware:
         )
 
 
+def _ensure_directories(app_settings: Settings) -> None:
+    """Create the data directories, or fail with a message an operator can act on."""
+    try:
+        app_settings.ensure_dirs()
+    except OSError as exc:
+        raise RuntimeError(
+            "cannot create the application data directories "
+            f"(DB_PATH={app_settings.db_path}, UPLOAD_DIR={app_settings.upload_dir}, "
+            f"SAMPLES_DIR={app_settings.samples_dir}): {exc}"
+        ) from exc
+
+
 def _dispose(container: Container | None) -> None:
-    """Release whatever the container holds, best effort."""
+    """Release whatever the container holds, best effort.
+
+    ``Container.close`` owns the whole graph (store, provider clients, ingest
+    worker pool). A duck-typed container -- the ones tests inject -- only has to
+    offer a store, so fall back to closing that.
+    """
     if container is None:
         return
-    close = getattr(container.store, "close", None)
+    close = getattr(container, "close", None)
     if callable(close):
         close()
+        return
+    store_close = getattr(getattr(container, "store", None), "close", None)
+    if callable(store_close):
+        store_close()
 
 
 def _lifespan(app_settings: Settings):
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        built_here = getattr(app.state, "container", None) is None
-        if built_here:
-            app.state.container = build_container(app_settings)
+        # Directory creation happens here, not in ``create_app``: importing the
+        # module must not touch the filesystem, and a bad DB_PATH has to fail
+        # as a startup error an operator can read rather than an import
+        # traceback that looks like a packaging bug.
+        _ensure_directories(app_settings)
+
+        if getattr(app.state, "container", None) is None:
+            try:
+                app.state.container = build_container(app_settings)
+            except Exception:
+                # Fail fast, loudly: a process that is up but cannot answer is
+                # worse for orchestration than one that exits and is restarted.
+                logger.critical(
+                    "the application container could not be built "
+                    "(db=%s offline=%s); refusing to start",
+                    app_settings.db_path,
+                    app_settings.offline_mode,
+                    exc_info=True,
+                )
+                app.state.container = None
+                raise
+        # A crash mid-ingest leaves a blob in UPLOAD_DIR that no document row
+        # names. Reclaim those once, at startup; the sweep is fail-closed (it
+        # deletes nothing if it cannot read the database) and skips files newer
+        # than its grace period.
+        ingestor = getattr(app.state.container, "ingestor", None)
+        sweep = getattr(ingestor, "sweep_orphaned_uploads", None)
+        if callable(sweep):
+            try:
+                removed = sweep()
+                if removed:
+                    logger.info("reclaimed %d orphaned upload(s) at startup", removed)
+            except Exception:
+                logger.warning("the orphaned-upload sweep failed", exc_info=True)
+
         logger.info(
             "startup complete (offline=%s db=%s)",
             app_settings.offline_mode,
@@ -222,9 +294,11 @@ def _lifespan(app_settings: Settings):
         try:
             yield
         finally:
-            if built_here:
-                _dispose(app.state.container)
-                app.state.container = None
+            # The container is ours whether we built it or it was injected on
+            # ``app.state``: injection transfers ownership (see
+            # ``services.container``). ``Container.close`` is idempotent.
+            _dispose(getattr(app.state, "container", None))
+            app.state.container = None
             logger.info("shutdown complete")
 
     return lifespan
@@ -233,7 +307,6 @@ def _lifespan(app_settings: Settings):
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Build the application. Injected settings keep tests hermetic."""
     cfg = settings or default_settings
-    cfg.ensure_dirs()
 
     if not logging.getLogger().handlers:
         logging.basicConfig(

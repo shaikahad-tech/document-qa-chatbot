@@ -329,8 +329,7 @@ def health(
     try:
         if not container.store.ping():
             raise RuntimeError("store ping failed")
-        documents = len(container.store.list_documents())
-        chunks = container.store.count_chunks()
+        documents, chunks = container.health_counts()
     except Exception:
         logger.exception("health probe could not reach the store")
         db = "error"
@@ -408,6 +407,7 @@ async def upload_document(
         )
     except IngestionError as exc:
         raise ApiError(400, str(exc)) from exc
+    container.invalidate_health()
     return DocumentMeta.model_validate(document)
 
 
@@ -423,6 +423,7 @@ async def ingest_sample(
 ) -> DocumentMeta:
     try:
         document = await run_in_threadpool(container.ingestor.ingest_sample, payload.name)
+        container.invalidate_health()
     except IngestionError as exc:
         unknown = str(exc).startswith("Unknown sample")
         raise ApiError(404 if unknown else 400, str(exc)) from exc
@@ -448,6 +449,7 @@ def delete_document(
 ) -> DeletedResponse:
     if not container.store.delete_document(document_id):
         raise ApiError(404, "Document not found.")
+    container.invalidate_health()
     return DeletedResponse(deleted=True)
 
 
@@ -595,9 +597,6 @@ async def _sse_stream(
                     yield _sse(event)
             finally:
                 events.close()
-    except GeneratorExit:
-        logger.info("client disconnected (conversation=%s)", conversation_id)
-        raise
     except Exception:
         logger.exception("chat stream failed for conversation %s", conversation_id)
         # A failure after the pipeline's own ``done`` is not worth a second
