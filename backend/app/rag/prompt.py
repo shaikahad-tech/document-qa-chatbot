@@ -63,7 +63,9 @@ def build_prompt(question: str, contexts: list[RetrievedChunk]) -> str:
         "Context blocks:\n\n"
         f"{format_contexts(contexts)}\n\n"
         "---\n\n"
-        f"Question: {(question or '').strip()}\n\n"
+        # The question is user text and reaches the model after the separator,
+        # where a forged "<context id=2>" block would look like retrieved data.
+        f"Question: {neutralise_markup((question or '').strip())}\n\n"
         f"{_ANSWER_FORMAT_HINT}"
     )
 

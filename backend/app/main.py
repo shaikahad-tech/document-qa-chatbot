@@ -75,6 +75,20 @@ MISSING_INDEX_HTML = """<!doctype html>
 """
 
 
+class _BodyTooLarge(Exception):
+    """Raised from the receive wrapper when a body exceeds its cap."""
+
+
+async def _too_large(scope: dict, receive: Callable, send: Callable) -> None:
+    response = JSONResponse(
+        status_code=413,
+        content=ErrorResponse(
+            detail="The request body is too large.", code="payload_too_large"
+        ).model_dump(),
+    )
+    await response(scope, receive, send)
+
+
 class RequestContextMiddleware:
     """Request id + timing, logged (never printed).
 
@@ -106,32 +120,42 @@ class RequestContextMiddleware:
                 message["headers"] = headers
             await send(message)
 
-        # A JSON body has no natural cap; uploads enforce their own. Without
-        # this, a 30 MB POST is read into memory before any handler sees it.
-        if scope.get("path", "").startswith("/api/") and not scope.get(
-            "path", ""
-        ).startswith("/api/documents"):
+        # A JSON body has no natural cap; the upload route enforces its own.
+        # The declared Content-Length is checked first, then the bytes actually
+        # received: a chunked request declares nothing and used to sail past.
+        path = scope.get("path", "")
+        effective_receive = receive
+        if path.startswith("/api/") and path != "/api/documents":
             length = dict(scope.get("headers") or []).get(b"content-length", b"")
             try:
                 declared = int(length or 0)
             except ValueError:
                 declared = 0
             if declared > MAX_JSON_BODY_BYTES:
-                response = JSONResponse(
-                    status_code=413,
-                    content=ErrorResponse(
-                        detail="The request body is too large.", code="payload_too_large"
-                    ).model_dump(),
-                )
-                await response(scope, receive, send)
+                await _too_large(scope, receive, send)
                 return
+
+            received = 0
+
+            async def guarded_receive() -> dict:
+                nonlocal received
+                message = await receive()
+                if message.get("type") == "http.request":
+                    received += len(message.get("body") or b"")
+                    if received > MAX_JSON_BODY_BYTES:
+                        raise _BodyTooLarge
+                return message
+
+            effective_receive = guarded_receive
 
         started = time.perf_counter()
         try:
-            await self.app(scope, receive, send_wrapper)
+            await self.app(scope, effective_receive, send_wrapper)
+        except _BodyTooLarge:
+            await _too_large(scope, receive, send_wrapper)
         except Exception:
             logger.exception(
-                "request failed id=%s method=%s path=%s duration_ms=%.1f",
+                "request failed id=%s method=%s path=%r duration_ms=%.1f",
                 request_id,
                 scope.get("method"),
                 scope.get("path"),
@@ -139,7 +163,7 @@ class RequestContextMiddleware:
             )
             raise
         logger.info(
-            "%s %s -> %s (%.1f ms) id=%s",
+            "%s %r -> %s (%.1f ms) id=%s",
             scope.get("method"),
             scope.get("path"),
             status.get("code", "?"),

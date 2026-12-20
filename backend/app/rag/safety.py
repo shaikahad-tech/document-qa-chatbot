@@ -56,7 +56,9 @@ def neutralise_markup(text: str) -> str:
 
 #: A bracketed number inside a document looks exactly like a citation the model
 #: was told to write, so a document could fabricate one.
-_BRACKET_NUMBER_RE = re.compile(r"\[\s*(\d{1,4})\s*\]")
+#: Groups count too: the guardrail deliberately keeps "[1, 2]", so a document
+#: writing that shape would otherwise forge a two-source citation.
+_BRACKET_NUMBER_RE = re.compile(r"\[\s*(-?\d+(?:\s*,\s*-?\d+)*)\s*\]")
 
 
 def neutralise_citation_markers(text: str) -> str:

@@ -26,3 +26,7 @@ logs/
 .DS_Store
 .idea/
 .vscode/
+
+eval/report.json
+eval/report_handbook.json
+eval/rag_report.json

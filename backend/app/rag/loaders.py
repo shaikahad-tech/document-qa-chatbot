@@ -156,46 +156,84 @@ def _load_pdf(path: Path) -> list[Page]:
     return pages
 
 
+def _docx_table_rows(table: Any) -> list[str]:
+    """Render a Word table as pipe rows, the shape the answerer understands."""
+    rows: list[str] = []
+    for row in table.rows:
+        cells = [(cell.text or "").strip().replace("\n", " ") for cell in row.cells]
+        if any(cells):
+            rows.append(" | ".join(cells))
+    return rows
+
+
 def _load_docx(path: Path) -> list[Page]:
     import docx  # python-docx
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
 
     document = docx.Document(str(path))
     pages: list[Page] = []
     buffer: list[str] = []
     heading: str | None = None
 
-    for paragraph in document.paragraphs:
-        text = (paragraph.text or "").strip()
-        if not text:
-            continue
-        style_name = ""
-        style = getattr(paragraph, "style", None)
-        if style is not None and getattr(style, "name", None):
-            style_name = str(style.name).lower()
-        is_heading = style_name.startswith("heading") or style_name == "title"
-        if is_heading:
-            if buffer:
-                pages.append(
-                    Page(
-                        text=_clean_text("\n\n".join(buffer)),
-                        number=len(pages) + 1,
-                        heading=heading,
-                    )
+    def flush() -> None:
+        nonlocal buffer, heading
+        # A heading with no body is still content: emit it rather than lose it.
+        text = "\n\n".join(buffer) if buffer else (heading or "")
+        if text.strip():
+            pages.append(
+                Page(
+                    text=_clean_text(text),
+                    number=len(pages) + 1,
+                    heading=heading,
                 )
-                buffer = []
-            heading = text
-            continue
-        buffer.append(text)
+            )
+        buffer = []
 
-    if buffer:
-        pages.append(
-            Page(text=_clean_text("\n\n".join(buffer)), number=len(pages) + 1, heading=heading)
-        )
+    # ``document.paragraphs`` skips table cells entirely, so a table-only DOCX
+    # produced "no extractable text". Walk the body in document order instead.
+    for child in document.element.body.iterchildren():
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag == "p":
+            paragraph = Paragraph(child, document)
+            text = (paragraph.text or "").strip()
+            if not text:
+                continue
+            style = getattr(paragraph, "style", None)
+            style_name = str(getattr(style, "name", "") or "").lower()
+            if style_name.startswith("heading") or style_name == "title":
+                if buffer or heading:
+                    flush()
+                heading = text
+                continue
+            buffer.append(text)
+        elif tag == "tbl":
+            rows = _docx_table_rows(Table(child, document))
+            if rows:
+                buffer.extend(rows)
+
+    if buffer or heading:
+        flush()
     return pages
 
 
-_HTML_BLOCK_TAGS = ("h1", "h2", "p", "li", "td", "pre", "blockquote", "dd", "figcaption")
+_HTML_BLOCK_TAGS = (
+    "h1", "h2", "h3", "h4", "h5", "h6",
+    "p", "li", "td", "th", "dt", "dd", "pre", "blockquote", "figcaption",
+    "div", "span", "section", "article",
+)
+_HTML_HEADING_TAGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
 _HTML_NOISE_TAGS = ("script", "style", "nav", "header", "footer", "aside", "noscript", "form", "svg")
+
+
+def _has_block_ancestor(node: Any) -> bool:
+    """True when an ancestor is itself a captured block, so text is not doubled."""
+    parent = getattr(node, "parent", None)
+    while parent is not None:
+        if getattr(parent, "name", None) in _HTML_BLOCK_TAGS:
+            return True
+        parent = getattr(parent, "parent", None)
+    return False
 
 
 def _load_html(path: Path) -> list[Page]:
@@ -203,41 +241,63 @@ def _load_html(path: Path) -> list[Page]:
 
     raw = path.read_text(encoding="utf-8", errors="replace")
     soup = BeautifulSoup(raw, "html.parser")
+
+    # Capture the document title before chrome is stripped: an <h1> often lives
+    # inside <header>, which would otherwise take the title with it.
+    document_title = ""
+    for candidate in soup.find_all(["h1", "title"]):
+        text = _clean_text(candidate.get_text(" ", strip=True))
+        if text:
+            document_title = text
+            break
+
     for tag in soup(_HTML_NOISE_TAGS):
         tag.decompose()
 
-    blocks = soup.find_all(list(_HTML_BLOCK_TAGS))
+    # Only outermost blocks: a <p> inside a <div> would otherwise be emitted
+    # twice, once as the div's text and once as its own.
+    blocks = [
+        block
+        for block in soup.find_all(list(_HTML_BLOCK_TAGS))
+        if not _has_block_ancestor(block)
+    ]
     pages: list[Page] = []
     buffer: list[str] = []
     heading: str | None = None
 
-    if blocks:
-        for block in blocks:
-            text = _clean_text(block.get_text(" ", strip=True))
-            if not text:
-                continue
-            if block.name in {"h1", "h2"}:
-                if buffer:
-                    pages.append(
-                        Page(
-                            text=_clean_text("\n\n".join(buffer)),
-                            number=len(pages) + 1,
-                            heading=heading,
-                        )
-                    )
-                    buffer = []
-                heading = text
-                continue
-            buffer.append(text)
-    else:  # pragma: no cover - defensive: markup without any known block tag
+    def flush() -> None:
+        nonlocal buffer
+        if buffer:
+            pages.append(
+                Page(
+                    text=_clean_text("\n\n".join(buffer)),
+                    number=len(pages) + 1,
+                    heading=heading,
+                )
+            )
+            buffer = []
+
+    for block in blocks:
+        text = _clean_text(block.get_text(" ", strip=True))
+        if not text:
+            continue
+        if block.name in _HTML_HEADING_TAGS:
+            flush()
+            heading = text
+            continue
+        buffer.append(text)
+    flush()
+    if heading and pages and pages[-1].heading != heading:
+        pages.append(Page(text=heading, number=len(pages) + 1, heading=heading))
+    elif heading and not pages:
+        pages.append(Page(text=heading, number=1, heading=heading))
+
+    if not pages:  # markup with no known block tag at all
         fallback = _clean_text(soup.get_text("\n", strip=True))
         if fallback:
-            buffer.append(fallback)
-
-    if buffer:
-        pages.append(
-            Page(text=_clean_text("\n\n".join(buffer)), number=len(pages) + 1, heading=heading)
-        )
+            pages.append(Page(text=fallback, number=1, heading=document_title or None))
+    elif document_title and pages[0].heading in (None, ""):
+        pages[0].heading = document_title
     return pages
 
 
@@ -251,7 +311,12 @@ def _load_text(path: Path, markdown: bool = False) -> list[Page]:
     heading structure at all, so its pages report ``heading=None``.
     """
     raw = path.read_text(encoding="utf-8", errors="replace")
-    blocks = [block.strip() for block in _BLANK_LINE_RE.split(raw) if block.strip()]
+    if markdown:
+        raw = _strip_front_matter(raw)
+    # Keep the raw block for heading detection: stripping first made an
+    # indented code line ("    # comment") look like a heading, and swallowed
+    # the rest of the block as heading text.
+    blocks = [block for block in _BLANK_LINE_RE.split(raw) if block.strip()]
 
     pages: list[Page] = []
     buffer: list[str] = []
@@ -273,26 +338,47 @@ def _load_text(path: Path, markdown: bool = False) -> list[Page]:
             buffer_chars = 0
 
     for block in blocks:
-        match = _MD_HEADING_RE.match(block.splitlines()[0]) if (markdown and block) else None
-        if match and len(block.splitlines()) <= 2:
+        lines = block.splitlines()
+        first = lines[0] if lines else ""
+        # A heading starts with # in column 0. Body text on the following lines
+        # belongs to the section, not to the heading: "# Title" followed
+        # immediately by a paragraph used to lose the paragraph.
+        match = _MD_HEADING_RE.match(first) if (markdown and first[:1] == "#") else None
+        if match:
             flush()
             text = match.group(2).strip()
             section = text
             if len(match.group(1)) == 1 and title is None:
                 title = text
+            remainder = "\n".join(lines[1:]).strip()
+            if remainder:
+                buffer.append(remainder)
+                buffer_chars += len(remainder)
             continue
-        buffer.append(block)
-        buffer_chars += len(block)
+        buffer.append(block.strip())
+        buffer_chars += len(block.strip())
         if buffer_chars >= TEXT_PAGE_CHARS:
             flush()
 
     flush()
+    # The H1 may only be discovered after page 1 was written; attribute it then
+    # so a leading "## Preface" cannot stand in for the document title.
+    if markdown and title and pages and pages[0].heading != title:
+        pages[0].heading = title
     return pages
 
 
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
+_FRONT_MATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*(?:\n|\Z)", re.DOTALL)
+
+
+def _strip_front_matter(raw: str) -> str:
+    """Drop a leading YAML front-matter block so it cannot become the title."""
+    return _FRONT_MATTER_RE.sub("", raw, count=1)
+
+
 def _clean_text(text: str) -> str:
     """Normalise whitespace without destroying paragraph structure."""
     if not text:
@@ -305,14 +391,23 @@ def _clean_text(text: str) -> str:
 
 
 def _finalise(pages: list[Page]) -> list[Page]:
-    """Drop empty pages, renumber, and guarantee ``number`` is 1-based."""
+    """Drop empty pages and guarantee ``number`` is 1-based.
+
+    A page that already carries a number keeps it: dropping a blank page must
+    not renumber the ones after it, or every citation past that point names the
+    wrong page of the PDF.
+    """
     result: list[Page] = []
     for page in pages:
         text = _clean_text(page.text)
         if not text:
             continue
         result.append(
-            Page(text=text, number=len(result) + 1, heading=_clean_heading(page.heading))
+            Page(
+                text=text,
+                number=page.number if page.number else len(result) + 1,
+                heading=_clean_heading(page.heading),
+            )
         )
     return result
 

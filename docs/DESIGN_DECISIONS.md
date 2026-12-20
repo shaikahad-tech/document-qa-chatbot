@@ -15,7 +15,8 @@ after delete) that simply cannot occur here.
 
 **Cost.** O(n) query time, and the current implementation pays more than it should: both
 searches decode every row and score in Python under the store's lock. Measured at 5,000 chunks:
-**59 ms dense and 246 ms lexical per query** (so ~305 ms per hybrid query). The 20,000-chunk
+**0.9 ms dense and 0.3 ms lexical per query** (~1.2 ms hybrid, from a cached matrix). Before
+that fix the same measurement was 59 ms and 246 ms, which is what forced the change. The 20,000-chunk
 figure has not been measured; a single matrix multiply over 20,000 × 768 would be ~15 ms, but
 that is not what the code does today.
 
@@ -43,7 +44,8 @@ is absolute and cosine-only; "which of these passages is most useful" is relativ
 Conflating them was a measured regression, not a matter of taste.
 
 **Cost.** Two searches per query, one extra normalisation, a weight to tune, and two numbers to
-keep straight in the code and the docs. The lexical pass is the slow half (246 ms at 5k chunks).
+keep straight in the code and the docs. Both passes now read a cached corpus index, so
+neither is a bottleneck (0.9 ms dense, 0.3 ms lexical at 5k chunks).
 
 **Would change my mind.** A cross-encoder over the top 20 would beat both signals for ordering
 and is still the biggest single quality win available.

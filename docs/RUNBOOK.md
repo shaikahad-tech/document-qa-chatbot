@@ -19,7 +19,7 @@ Open <http://127.0.0.1:8000>. The sidebar shows a health chip: **Gemini live** o
 ```bash
 make install   # same as above, plus .env
 make run       # no --reload
-make test      # 239+ tests, no network needed
+make test      # 377 tests, no network needed
 make eval      # offline retrieval-quality report
 ```
 
@@ -55,7 +55,7 @@ OFFLINE_MODE=true python -m uvicorn backend.app.main:app --port 8000
 ```
 
 Retrieval, citations, conversations and the whole UI work; answers are extracted verbatim
-from the document rather than paraphrased, and every response is marked `degraded`. This is
+from the document rather than paraphrased, and `degraded` is `false` (it flags a mid-request provider failure); `gemini_enabled: false` is what identifies the offline engine. This is
 also how the test suite runs, so CI needs no secrets.
 
 ## 4. Common problems
@@ -63,8 +63,8 @@ also how the test suite runs, so CI needs no secrets.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Health chip says *offline fallback* with a key set | key blank/whitespace, or `OFFLINE_MODE=true` | check `.env`, restart |
-| `400 Unsupported file type` | extension not in `.pdf .txt .md .markdown .html .htm .docx` | convert, or upload the text |
-| `413` | file over `MAX_UPLOAD_MB` (20) | raise the cap or split the file |
+| `415 Unsupported file type` | extension not in `.pdf .txt .md .markdown .html .htm .docx` | convert, or upload the text |
+| `413` | file over `MAX_UPLOAD_MB` (10) | raise the cap or split the file |
 | `400 … no extractable text` | scanned PDF with no text layer | OCR it first |
 | Every answer is the refusal sentence | nothing indexed, or nothing scored above `MIN_SCORE` | load a document; lower `MIN_SCORE` |
 | Answers look terse and quote-heavy | offline extractive engine | set a key, or check the health chip |
@@ -88,7 +88,9 @@ curl -s -X POST localhost:8000/api/chat -H 'content-type: application/json' \
 
 ```bash
 docker build -t document-qa-chatbot .
-docker run --rm -p 8000:8000 --env-file .env -v "$PWD/data:/app/data" document-qa-chatbot
+docker run --rm -p 8000:8000 --env-file .env \
+  --user "$(id -u):$(id -g)" \
+  -v "$PWD/data:/app/data" document-qa-chatbot
 ```
 
 The image runs as a non-root user, keeps `data/` on a volume so documents survive a restart,

@@ -88,7 +88,7 @@ Why brute force: the target corpus is thousands to low tens of thousands of chun
 dot product needs no ANN index to keep in sync. It is not free, though: `store.search()` and
 `store.keyword_search()` each decode **every** vector/text row and loop in Python, and both run
 from a cached corpus index (built once per corpus version, outside the lock). Measured on the
-review machine: **59 ms dense and 246 ms lexical
+review machine: **0.9 ms dense and 0.3 ms lexical
 per query at 5,000 chunks** (~305 ms per hybrid query, holding the lock throughout). The
 20,000-chunk figure has not been measured; scaling the Python loops linearly suggests roughly
 1.2 s, which is an extrapolation, not a benchmark.
@@ -206,7 +206,7 @@ whatever the server has stored.
 | End-to-end | Upload → index → ask → citations, including the unanswerable case |
 | Quality | `scripts/eval_rag.py` over a 15-question golden set (hit-rate@k, MRR, refusal accuracy) |
 
-`python -m pytest` runs **341 tests**, all offline. No test requires a network connection or an
+`python -m pytest` runs **377 tests**, all offline. No test requires a network connection or an
 API key. The `live` marker runs real-API smoke tests only when `GEMINI_API_KEY` is present.
 
 ## What I would do next

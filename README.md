@@ -166,7 +166,7 @@ Every setting is an environment variable; see [`.env.example`](.env.example).
 | `MAX_EXTRACTED_CHARS` | `8000000` | Same, measured on extracted text |
 | `REQUEST_TIMEOUT` | `60.0` | Per-call timeout for the provider HTTP clients |
 | `EMBED_BATCH_SIZE` | `32` | Texts per `batchEmbedContents` request |
-| `MAX_QUESTION_CHARS` | `2000` | Longer questions are truncated, not rejected |
+| `MAX_QUESTION_CHARS` | `4000` | Longer questions are truncated, not rejected |
 
 ## Project layout
 
@@ -193,7 +193,8 @@ docs/              contracts, architecture, API reference, design decisions
 - **SQLite + numpy, not a vector database.** For a single-document or departmental corpus
   (tens of thousands of chunks) an exact search needs no index to keep in sync, and it removes
   an entire service from the deployment. It is not free: both searches decode every row and
-  score in Python, measured at 59 ms dense and 246 ms lexical per query at 5,000 chunks. The
+  score in Python, measured at 0.9 ms dense and 0.3 ms lexical per query at 5,000 chunks
+  (from a cached matrix, after the fix that replaced the per-chunk loop). The
   `VectorStore` interface is small enough to swap in pgvector or Qdrant later without touching
   the pipeline.
 - **Two scores, two questions.** `MIN_SCORE` is a floor on the raw cosine ("is this passage

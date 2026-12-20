@@ -41,6 +41,19 @@ def estimate_tokens(text: str) -> int:
     return max(1, math.ceil(len(text) / CHARS_PER_TOKEN))
 
 
+#: Hard ceiling on one chunk's characters. A word-window chunker cannot bound
+#: size for scripts without spaces: 600k characters of Japanese was one chunk
+#: of ~150k tokens. Such a "word" is split on character boundaries instead.
+MAX_CHUNK_CHARS = 6000
+
+
+def _bound_length(text: str, limit: int = MAX_CHUNK_CHARS) -> list[str]:
+    """Split ``text`` so no piece exceeds ``limit`` characters."""
+    if len(text) <= limit:
+        return [text]
+    return [text[i : i + limit] for i in range(0, len(text), limit)]
+
+
 def chunk_text(text: str, size_words: int = 220, overlap_words: int = 40) -> list[str]:
     """Split ``text`` into overlapping word windows.
 
@@ -59,14 +72,14 @@ def chunk_text(text: str, size_words: int = 220, overlap_words: int = 40) -> lis
     step = max(1, size - overlap)
 
     if len(words) <= size:
-        return [" ".join(words)]
+        return _bound_length(" ".join(words))
 
     chunks: list[str] = []
     start = 0
     total = len(words)
     while start < total:
         end = min(start + size, total)
-        chunks.append(" ".join(words[start:end]))
+        chunks.extend(_bound_length(" ".join(words[start:end])))
         if end >= total:
             break
         start += step
@@ -90,7 +103,9 @@ def chunk_pages(
             Chunk(text=window, ordinal=0, page=page.number, heading=page.heading)
             for window in windows
         ]
-        for chunk in _merge_short_chunks(page_chunks):
+        for chunk in _merge_short_chunks(
+            page_chunks, size_words=size_words, overlap_words=overlap_words
+        ):
             chunk.ordinal = ordinal
             ordinal += 1
             chunks.append(chunk)
@@ -100,7 +115,11 @@ def chunk_pages(
     return chunks
 
 
-def _merge_short_chunks(chunks: list[Chunk]) -> list[Chunk]:
+def _merge_short_chunks(
+    chunks: list[Chunk],
+    size_words: int = 220,
+    overlap_words: int = 40,
+) -> list[Chunk]:
     """Fold sub-:data:`MIN_CHUNK_WORDS` chunks into the previous chunk.
 
     Only ever merges within the list it is given, which is one page's worth of
@@ -114,9 +133,28 @@ def _merge_short_chunks(chunks: list[Chunk]) -> list[Chunk]:
     for chunk in chunks:
         if merged and len(chunk.text.split()) < MIN_CHUNK_WORDS:
             previous = merged[-1]
-            new_words = _new_words(previous.text.split(), chunk.text.split())
-            if new_words:
-                previous.text = " ".join([*previous.text.split(), *new_words])
+            new_words = _new_words(
+                previous.text.split(), chunk.text.split(), overlap_words
+            )
+            if not new_words:
+                continue
+            combined = [*previous.text.split(), *new_words]
+            if len(combined) <= size_words:
+                previous.text = " ".join(combined)
+                continue
+            # Merging would exceed the window: keep the merged text as extra
+            # windows of the same size rather than one oversized chunk.
+            pieces = chunk_text(" ".join(combined), size_words=size_words, overlap_words=0)
+            previous.text = pieces[0]
+            for piece in pieces[1:]:
+                merged.append(
+                    Chunk(
+                        text=piece,
+                        ordinal=previous.ordinal,
+                        page=previous.page,
+                        heading=previous.heading,
+                    )
+                )
             continue
         merged.append(
             Chunk(
@@ -129,9 +167,19 @@ def _merge_short_chunks(chunks: list[Chunk]) -> list[Chunk]:
     return merged
 
 
-def _new_words(previous: list[str], following: list[str]) -> list[str]:
-    """``following`` minus the prefix it repeats from the end of ``previous``."""
-    for shared in range(min(len(previous), len(following)), 0, -1):
+def _new_words(
+    previous: list[str], following: list[str], overlap_words: int | None = None
+) -> list[str]:
+    """``following`` minus the prefix it repeats from the end of ``previous``.
+
+    ``overlap_words`` caps how much may be treated as overlap. Without the cap
+    a genuine repeat at the seam (a document that really does repeat five words)
+    was deleted from the text.
+    """
+    longest = min(len(previous), len(following))
+    if overlap_words is not None:
+        longest = min(longest, max(0, int(overlap_words)))
+    for shared in range(longest, 0, -1):
         if previous[-shared:] == following[:shared]:
             return following[shared:]
     return list(following)

@@ -100,14 +100,19 @@ def test_page_and_heading_are_preserved() -> None:
     assert all(chunk.heading == "Relativity" for chunk in chunks)
 
 
-def test_short_tail_is_merged_into_previous_chunk() -> None:
-    # 35 words with 20-word windows and no overlap -> 20 + 15 words; the 15-word
-    # tail is below MIN_CHUNK_WORDS and must be folded into the previous chunk.
+def test_a_merged_tail_never_exceeds_the_window() -> None:
+    """35 words with 20-word windows: the 15-word tail is merged, then re-windowed.
+
+    The merge used to produce one 35-word chunk, breaking the size contract the
+    rest of the pipeline relies on. Every word must still be present exactly
+    once, and no chunk may exceed ``size_words``.
+    """
     pages = [_page(35, 1)]
     chunks = chunk_pages(pages, size_words=20, overlap_words=0)
 
-    assert len(chunks) == 1
-    assert len(chunks[0].text.split()) == 35
+    assert all(len(chunk.text.split()) <= 20 for chunk in chunks)
+    words = [word for chunk in chunks for word in chunk.text.split()]
+    assert words == [f"w{index:03d}" for index in range(35)]
 
 
 def _seam_duplicates(chunks) -> list[list[str]]:
@@ -156,9 +161,10 @@ def test_short_tail_merges_only_the_words_it_adds() -> None:
     pages = [_page(49, 1)]
     chunks = chunk_pages(pages, size_words=40, overlap_words=8)
 
-    assert len(chunks) == 1
-    words = chunks[0].text.split()
-    assert len(words) == 49
+    # The merged text (40 + 9 new words) exceeds the window, so it is re-windowed
+    # rather than kept as one oversized chunk; no word may be lost or repeated.
+    assert all(len(chunk.text.split()) <= 40 for chunk in chunks)
+    words = [word for chunk in chunks for word in chunk.text.split()]
     assert words == _words(49)
 
 

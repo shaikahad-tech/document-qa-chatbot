@@ -34,7 +34,8 @@ lint:            ## Compile-check every module
 	$(PY) -m compileall -q backend scripts
 
 clean:           ## Remove caches and local db
-	rm -rf .pytest_cache __pycache__ backend/**/__pycache__ eval/report.json
+	rm -rf .pytest_cache __pycache__
+	find backend scripts -name __pycache__ -type d -exec rm -rf {} +
 	rm -f data/docqa.sqlite3 data/docqa.sqlite3-wal data/docqa.sqlite3-shm
 
 docker:          ## Build the container image

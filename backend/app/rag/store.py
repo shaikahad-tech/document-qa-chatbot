@@ -212,7 +212,7 @@ class _CorpusIndex:
 
     def scope_mask(self, document_ids: Sequence[str] | None) -> np.ndarray:
         """Boolean mask of the rows that belong to ``document_ids`` (all if None)."""
-        if not document_ids:
+        if document_ids is None:
             return np.ones(len(self.rows), dtype=bool)
         wanted = {_as_text(document_id) for document_id in document_ids}
         return np.fromiter(
@@ -523,10 +523,16 @@ class VectorStore:
         return int(row["n"]) if row else 0
 
     def all_chunks(self, document_ids: list[str] | None = None) -> list[dict]:
-        """Every chunk, optionally restricted to some documents, with vectors."""
+        """Every chunk, optionally restricted to some documents, with vectors.
+
+        An explicit empty list means "no documents" and returns nothing: it must
+        not be read as "all documents", and it must not reach SQL as ``IN ()``.
+        """
+        if document_ids is not None and not document_ids:
+            return []
         query = _CHUNK_SELECT
         params: list[Any] = []
-        if document_ids:
+        if document_ids is not None:
             placeholders = ", ".join("?" for _ in document_ids)
             query += f" WHERE c.document_id IN ({placeholders})"
             params.extend(_as_text(doc_id) for doc_id in document_ids)
@@ -629,13 +635,18 @@ class VectorStore:
         candidates = np.flatnonzero(matched > 0.0)
         if not candidates.size:
             return []
-        scores = np.minimum(1.0, matched[candidates] / weight_total)
+        # Normalise by the best match in this query. Dividing by ``weight_total``
+        # clipped every chunk that covered the whole query to exactly 1.0, so a
+        # term appearing ten times scored the same as one appearance and the
+        # ordering fell back to ordinal.
+        best = float(matched[candidates].max()) or 1.0
+        scores = np.minimum(1.0, matched[candidates] / best)
         ordered = _rank(corpus, candidates, scores)[:top_k]
         return [
             self._to_retrieved(
                 corpus.rows[position],
-                score=float(np.minimum(1.0, matched[position] / weight_total)),
-                lexical_score=float(np.minimum(1.0, matched[position] / weight_total)),
+                score=float(np.minimum(1.0, matched[position] / best)),
+                lexical_score=float(np.minimum(1.0, matched[position] / best)),
             )
             for position in ordered
         ]

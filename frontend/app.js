@@ -545,7 +545,7 @@ function renderHealth(health) {
  * @param {string} [extra] reason text from a degraded chat response
  */
 function updateDegradedBanner(health, extra = "") {
-  const dismissed = sessionStorage.getItem(BANNER_KEY) === "1";
+  const dismissed = readSession(BANNER_KEY) === "1";
   const offline = health ? !health.gemini_enabled : false;
   const degraded = health ? health.status === "degraded" : false;
   const show = Boolean(extra) || ((offline || degraded) && !dismissed);
@@ -1017,14 +1017,19 @@ function buildAnswerBody(text, citations) {
  * @param {Map<number, object>} byIndex
  */
 function appendInline(parent, line, byIndex) {
-  const pattern = /\[(\d{1,3})\]/g;
+  // The backend deliberately keeps grouped markers ("[1, 2]"), so each index in
+  // a group becomes its own chip; a single-index pattern left them as dead text.
+  const pattern = /\[\s*(-?\d+(?:\s*,\s*-?\d+)*)\s*\]/g;
   let cursor = 0;
   let match;
   while ((match = pattern.exec(line)) !== null) {
     if (match.index > cursor) {
       parent.appendChild(document.createTextNode(line.slice(cursor, match.index)));
     }
-    parent.appendChild(buildCitationChip(Number(match[1]), byIndex.get(Number(match[1]))));
+    for (const part of match[1].split(",")) {
+      const index = Number(part.trim());
+      parent.appendChild(buildCitationChip(index, byIndex.get(index)));
+    }
     cursor = match.index + match[0].length;
   }
   if (cursor < line.length) {
@@ -1337,13 +1342,16 @@ function createAssistantShell() {
       }
 
       sourcesHost.replaceChildren();
-      if (citations.length) {
-        sourcesHost.appendChild(buildSourcesPanel(citations, idPrefix));
+      // A refusal used no passage, so listing the retrieved ones under "Sources"
+      // would claim grounding the answer explicitly does not have.
+      const shownCitations = refused ? [] : citations;
+      if (shownCitations.length) {
+        sourcesHost.appendChild(buildSourcesPanel(shownCitations, idPrefix));
       }
 
       const meta = renderActions();
       const parts = [];
-      if (citations.length) parts.push(pluralise(citations.length, "source"));
+      if (shownCitations.length) parts.push(pluralise(shownCitations.length, "source"));
       if (payload.grounded === false) parts.push("not grounded");
       const latency = Number(payload.latency_ms);
       if (Number.isFinite(latency) && latency > 0) {
@@ -1925,6 +1933,23 @@ function newChat() {
   dom.chatSub.textContent = "Ask anything about your documents";
   closeDrawer();
   dom.input.focus();
+}
+
+/**
+ * Read a sessionStorage key without letting a blocked store throw.
+ *
+ * Every other storage access in this file is guarded; this one was not, and it
+ * is reached from the end of an answer, so a browser that blocks storage threw
+ * inside finish() and left the composer permanently busy.
+ * @param {string} key
+ * @returns {string|null}
+ */
+function readSession(key) {
+  try {
+    return sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
 }
 
 function initStaticHandlers() {
