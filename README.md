@@ -62,6 +62,14 @@ make docker      # container image
 - **Retrieval** — hybrid: cosine similarity over Gemini embeddings
   (`gemini-embedding-001`, 768-dim, L2-normalised) blended with a lexical overlap score,
   deduplicated and thresholded.
+- **Reranking** — a second stage re-scores candidates on how much of the question they
+  actually cover, plus a heading-match bonus. Cheap, local, no model download.
+- **Token economy** — a context budget trims the prompt to `CONTEXT_TOKEN_BUDGET` by
+  dropping the lowest-ranked passages, and an LRU answer cache keyed on question + scope +
+  corpus size serves repeats without a model call. Per-answer token usage is returned.
+- **Prompt-injection defence** — retrieved text is wrapped in `<context>` blocks with forged
+  closing tags defanged, the system prompt declares that content to be data, and questions
+  matching injection patterns are flagged in the response notes.
 - **Answering** — a strict grounding prompt: answer only from retrieved context, cite as
   `[n]`, refuse with a fixed sentence when the document does not cover the question.
 - **Guardrails** — citation indices are validated against the actual context set, empty and
@@ -126,6 +134,9 @@ Every setting is an environment variable; see [`.env.example`](.env.example).
 | `TOP_K` | `5` | Contexts per answer |
 | `MIN_SCORE` | `0.15` | Below this, the answer is treated as ungrounded |
 | `HYBRID_SEARCH` | `true` | Blend dense + lexical scores |
+| `RERANK_ENABLED` | `true` | Second-stage rerank on query coverage |
+| `CONTEXT_TOKEN_BUDGET` | `6000` | Prompt budget; lowest-ranked contexts are dropped |
+| `ANSWER_CACHE_SIZE` | `128` | LRU entries for repeated questions (0 disables) |
 | `OFFLINE_MODE` | `false` | Force the local engine, never call the API |
 | `DB_PATH` / `UPLOAD_DIR` | `data/...` | Storage locations |
 | `MAX_UPLOAD_MB` | `20` | Upload cap |
@@ -139,8 +150,8 @@ backend/app/
   main.py          app factory, static mount, middleware, lifespan
   api/routes.py    HTTP endpoints
   services/        container (DI) + ingestion
-  rag/             loaders, chunker, embeddings, store, retriever,
-                   prompt, generator, guardrails, pipeline
+  rag/             loaders, chunker, embeddings, store, retriever, rerank,
+                   budget, safety, prompt, generator, guardrails, pipeline
 frontend/          single-page chat UI (no build step)
 backend/tests/     unit + API + end-to-end tests
 eval/              golden Q&A set and the evaluation runner

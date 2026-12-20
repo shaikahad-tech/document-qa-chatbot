@@ -72,6 +72,9 @@ class Settings:
     top_k: int = 5
     min_score: float = 0.15
     hybrid_search: bool = True
+    rerank_enabled: bool = True
+    context_token_budget: int = 6000
+    answer_cache_size: int = 128
 
     host: str = "127.0.0.1"
     port: int = 8000
@@ -97,7 +100,7 @@ class Settings:
         return self.max_upload_mb * 1024 * 1024
 
     @classmethod
-    def from_env(cls) -> "Settings":
+    def from_env(cls) -> Settings:
         return cls(
             gemini_api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or None,
             llm_model=_env_str("LLM_MODEL", "gemini-flash-latest"),
@@ -108,6 +111,9 @@ class Settings:
             top_k=_env_int("TOP_K", 5),
             min_score=_env_float("MIN_SCORE", 0.15),
             hybrid_search=_env_bool("HYBRID_SEARCH", True),
+            rerank_enabled=_env_bool("RERANK_ENABLED", True),
+            context_token_budget=_env_int("CONTEXT_TOKEN_BUDGET", 6000),
+            answer_cache_size=_env_int("ANSWER_CACHE_SIZE", 128),
             host=_env_str("HOST", "127.0.0.1"),
             port=_env_int("PORT", 8000),
             log_level=_env_str("LOG_LEVEL", "INFO").upper(),

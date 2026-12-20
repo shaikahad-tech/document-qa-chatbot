@@ -188,3 +188,49 @@ document dict.
 container, mounts `/static` -> `frontend/`, serves `frontend/index.html` at `/`,
 CORS for localhost dev, `/api` router, global exception handler returning
 `ErrorResponse`. Module-level `app = create_app()`.
+
+## Additions made during integration
+
+These are additive and do not change any signature above.
+
+### `RetrievedChunk.rerank_score: float = 0.0`
+Blended second-stage score. `score` keeps the retrieval value, because
+`MIN_SCORE` is calibrated against it.
+
+### app/rag/rerank.py
+```python
+RETRIEVAL_WEIGHT = 0.65; COVERAGE_WEIGHT = 0.35; HEADING_BONUS = 0.05
+STOPWORDS: frozenset[str]
+def coverage(question_terms: set[str], text: str) -> float
+def rerank(question: str, contexts: list[RetrievedChunk], top_n: int | None = None) -> list[RetrievedChunk]
+```
+Reorders candidates by `0.65 * normalised retrieval + 0.35 * query-term coverage`
+plus a heading bonus. Not clamped, because the bonus must break ties at the top.
+Applied in `RAGPipeline._retrieve` when `settings.rerank_enabled`.
+
+### app/rag/safety.py
+```python
+INJECTION_RULES: tuple[tuple[str, re.Pattern[str]], ...]
+def detect_injection(text: str) -> list[str]
+def neutralise_markup(text: str) -> str
+def wrap_context(index: int, body: str) -> str
+```
+Retrieved text is wrapped in `<context id="n">` with forged closing tags
+defanged; the system prompt declares that block to be data, not instructions.
+A question matching an injection rule is logged and noted, never blocked.
+
+### app/rag/budget.py
+```python
+def estimate_tokens(text: str) -> int
+def budget_key(question: str, document_ids: list[str] | None, corpus_size: int) -> str
+def fit_contexts(contexts: list[RetrievedChunk], budget_tokens: int) -> tuple[list[RetrievedChunk], int]
+class AnswerCache:            # LRU; .get(key) -> AnswerResult | None, .put(key, result), .clear(), .hits/.misses
+```
+`fit_contexts` keeps the highest-ranked contexts that fit `CONTEXT_TOKEN_BUDGET`
+and always returns at least one. `AnswerCache` is keyed on the normalised
+question, the document scope and the current chunk count, so ingesting or
+deleting a document invalidates it.
+
+### New settings
+`rerank_enabled` (`RERANK_ENABLED`), `context_token_budget`
+(`CONTEXT_TOKEN_BUDGET`), `answer_cache_size` (`ANSWER_CACHE_SIZE`).

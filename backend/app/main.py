@@ -1,0 +1,255 @@
+"""FastAPI application factory, middleware and entrypoint.
+
+Run with ``uvicorn backend.app.main:app --reload`` from the repository root.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+import uuid
+from collections.abc import Callable
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from .api.routes import ERROR_CODES
+from .api.routes import router as api_router
+from .config import PROJECT_ROOT, Settings
+from .config import settings as default_settings
+from .models import API_VERSION, ErrorResponse
+from .services.container import Container, build_container
+
+logger = logging.getLogger(__name__)
+
+#: Resolved at import time, read inside ``create_app`` so tests can redirect it.
+FRONTEND_DIR: Path = Path(PROJECT_ROOT) / "frontend"
+
+CORS_ORIGINS = [
+    "http://localhost:8000",
+    "http://127.0.0.1:8000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+]
+
+REQUEST_ID_HEADER = "X-Request-ID"
+
+MISSING_INDEX_HTML = """<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Document Q&amp;A - frontend missing</title>
+    <style>
+      body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0;
+             min-height: 100vh; display: grid; place-items: center;
+             background: #f6f7f9; color: #1f2933; }
+      main { max-width: 34rem; padding: 2.5rem; background: #fff;
+             border-radius: 14px; box-shadow: 0 8px 30px rgba(15, 23, 42, .08); }
+      h1 { margin: 0 0 .75rem; font-size: 1.35rem; }
+      p { line-height: 1.6; margin: .5rem 0; }
+      code { background: #f1f5f9; padding: .15rem .35rem; border-radius: 5px; }
+      a { color: #1d4ed8; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>The web interface is not available</h1>
+      <p>The API is running, but <code>frontend/index.html</code> was not found on this
+         deployment, so there is no page to show here.</p>
+      <p>The HTTP API is unaffected: see <a href="/api/health">/api/health</a> and the
+         interactive docs at <a href="/docs">/docs</a>.</p>
+    </main>
+  </body>
+</html>
+"""
+
+
+class RequestContextMiddleware:
+    """Request id + timing, logged (never printed).
+
+    Raw ASGI rather than ``BaseHTTPMiddleware`` so ``text/event-stream``
+    responses are not buffered.
+    """
+
+    def __init__(self, app: Callable) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict, receive: Callable, send: Callable) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        incoming = dict(scope.get("headers") or []).get(b"x-request-id", b"")
+        request_id = incoming.decode("latin-1").strip()[:64] or uuid.uuid4().hex[:12]
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state["request_id"] = request_id
+
+        status: dict[str, Any] = {}
+
+        async def send_wrapper(message: dict) -> None:
+            if message.get("type") == "http.response.start":
+                status["code"] = message.get("status")
+                headers = list(message.get("headers") or [])
+                headers.append((REQUEST_ID_HEADER.lower().encode(), request_id.encode()))
+                message["headers"] = headers
+            await send(message)
+
+        started = time.perf_counter()
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except Exception:
+            logger.exception(
+                "request failed id=%s method=%s path=%s duration_ms=%.1f",
+                request_id,
+                scope.get("method"),
+                scope.get("path"),
+                (time.perf_counter() - started) * 1000,
+            )
+            raise
+        logger.info(
+            "%s %s -> %s (%.1f ms) id=%s",
+            scope.get("method"),
+            scope.get("path"),
+            status.get("code", "?"),
+            (time.perf_counter() - started) * 1000,
+            request_id,
+        )
+
+
+def _dispose(container: Container | None) -> None:
+    """Release whatever the container holds, best effort."""
+    if container is None:
+        return
+    close = getattr(container.store, "close", None)
+    if callable(close):
+        close()
+
+
+def _lifespan(app_settings: Settings):
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        built_here = getattr(app.state, "container", None) is None
+        if built_here:
+            app.state.container = build_container(app_settings)
+        logger.info(
+            "startup complete (offline=%s db=%s)",
+            app_settings.offline_mode,
+            app_settings.db_path,
+        )
+        try:
+            yield
+        finally:
+            if built_here:
+                _dispose(app.state.container)
+                app.state.container = None
+            logger.info("shutdown complete")
+
+    return lifespan
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    """Build the application. Injected settings keep tests hermetic."""
+    cfg = settings or default_settings
+    cfg.ensure_dirs()
+
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=getattr(logging, cfg.log_level.upper(), logging.INFO),
+            format="%(asctime)s %(levelname)-7s %(name)s: %(message)s",
+        )
+
+    app = FastAPI(
+        title="Document Q&A",
+        version=API_VERSION,
+        description="Upload documents and ask grounded questions about them.",
+        lifespan=_lifespan(cfg),
+    )
+    app.state.settings = cfg
+    app.state.container = None
+
+    app.add_middleware(RequestContextMiddleware)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(CORS_ORIGINS),
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+        expose_headers=[REQUEST_ID_HEADER],
+    )
+
+    # -- every failure is an ErrorResponse, never a traceback ---------------- #
+    @app.exception_handler(StarletteHTTPException)
+    async def http_exception_handler(request: Request, exc: StarletteHTTPException):
+        code = getattr(exc, "code", None) or ERROR_CODES.get(exc.status_code, "error")
+        detail = exc.detail if isinstance(exc.detail, str) else "Request failed."
+        return JSONResponse(
+            status_code=exc.status_code,
+            content=ErrorResponse(detail=detail, code=code).model_dump(),
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_exception_handler(request: Request, exc: RequestValidationError):
+        detail = "Invalid request payload."
+        errors = exc.errors()
+        if errors:
+            first = errors[0]
+            location = ".".join(
+                str(part) for part in first.get("loc", ()) if part != "body"
+            )
+            detail = f"Invalid request: {location or 'body'}: {first.get('msg', 'invalid value')}"
+        return JSONResponse(
+            status_code=422,
+            content=ErrorResponse(detail=detail, code="validation_error").model_dump(),
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception):
+        logger.exception("unhandled error on %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content=ErrorResponse(
+                detail="Internal server error.", code="internal_error"
+            ).model_dump(),
+        )
+
+    app.include_router(api_router)
+
+    # -- static assets + SPA entrypoint ------------------------------------- #
+    frontend_dir = Path(FRONTEND_DIR)
+    if frontend_dir.is_dir():
+        app.mount("/static", StaticFiles(directory=str(frontend_dir)), name="static")
+    else:
+        logger.warning("frontend directory not found at %s", frontend_dir)
+
+    @app.get("/", include_in_schema=False)
+    async def index():
+        index_file = Path(FRONTEND_DIR) / "index.html"
+        if index_file.is_file():
+            return FileResponse(index_file, media_type="text/html")
+        return HTMLResponse(MISSING_INDEX_HTML, status_code=503)
+
+    return app
+
+
+app = create_app()
+
+
+if __name__ == "__main__":  # pragma: no cover - manual runner
+    import uvicorn
+
+    uvicorn.run(
+        "backend.app.main:app",
+        host=default_settings.host,
+        port=default_settings.port,
+        log_level=default_settings.log_level.lower(),
+    )

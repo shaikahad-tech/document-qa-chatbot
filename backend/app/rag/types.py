@@ -45,20 +45,7 @@ class RetrievedChunk:
     score: float = 0.0
     dense_score: float = 0.0
     lexical_score: float = 0.0
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "chunk_id": self.chunk_id,
-            "document_id": self.document_id,
-            "document_title": self.document_title,
-            "text": self.text,
-            "ordinal": self.ordinal,
-            "page": self.page,
-            "heading": self.heading,
-            "score": round(self.score, 4),
-            "dense_score": round(self.dense_score, 4),
-            "lexical_score": round(self.lexical_score, 4),
-        }
+    rerank_score: float = 0.0
 
 
 @dataclass

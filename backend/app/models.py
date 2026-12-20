@@ -7,14 +7,16 @@ breaking clients.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+API_VERSION = "1.0.0"
+
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 class DocumentMeta(BaseModel):
@@ -128,7 +130,7 @@ class FeedbackResponse(BaseModel):
 
 class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"] = "ok"
-    version: str = "1.0.0"
+    version: str = API_VERSION
     llm_model: str = ""
     embed_model: str = ""
     embedder: str = ""
@@ -141,3 +143,26 @@ class HealthResponse(BaseModel):
 class ErrorResponse(BaseModel):
     detail: str
     code: str = "error"
+
+
+class SampleRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=200)
+
+
+class SampleInfo(BaseModel):
+    name: str
+    title: str
+    description: str = ""
+    ingested: bool = False
+
+
+class SamplesResponse(BaseModel):
+    samples: list[SampleInfo] = Field(default_factory=list)
+
+
+class DeletedResponse(BaseModel):
+    deleted: bool = True
+
+
+class ConversationListResponse(BaseModel):
+    conversations: list[ConversationSummary] = Field(default_factory=list)

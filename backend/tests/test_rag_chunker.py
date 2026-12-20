@@ -1,0 +1,163 @@
+"""Unit tests for the chunker: overlap, page boundaries, short-chunk merging."""
+
+from __future__ import annotations
+
+import itertools
+
+from app.rag.chunker import MIN_CHUNK_WORDS, chunk_pages, chunk_text, estimate_tokens
+from app.rag.types import Page
+
+
+def _words(count: int, prefix: str = "w") -> list[str]:
+    return [f"{prefix}{index:03d}" for index in range(count)]
+
+
+def _page(count: int, number: int, prefix: str = "w", heading: str | None = None) -> Page:
+    return Page(text=" ".join(_words(count, prefix)), number=number, heading=heading)
+
+
+# --------------------------------------------------------------------------- #
+# chunk_text
+# --------------------------------------------------------------------------- #
+def test_chunk_text_blank_input_returns_no_chunks() -> None:
+    assert chunk_text("") == []
+    assert chunk_text("   \n\t ") == []
+
+
+def test_chunk_text_short_input_is_one_chunk() -> None:
+    chunks = chunk_text(" ".join(_words(5)), size_words=220)
+    assert chunks == [" ".join(_words(5))]
+
+
+def test_chunk_text_windows_have_expected_overlap() -> None:
+    words = _words(31)
+    chunks = chunk_text(" ".join(words), size_words=10, overlap_words=3)
+
+    # 10-word windows stepping by 7: starts at 0, 7, 14, 21 (which reaches the end)
+    assert len(chunks) == 4
+    assert chunks[0].split() == words[0:10]
+    assert chunks[-1].split() == words[21:31]
+    for previous, following in itertools.pairwise(chunks):
+        assert previous.split()[-3:] == following.split()[:3]
+
+
+def test_chunk_text_covers_every_word_in_order() -> None:
+    words = _words(240)
+    chunks = chunk_text(" ".join(words), size_words=40, overlap_words=8)
+
+    covered = {word for chunk in chunks for word in chunk.split()}
+    assert covered == set(words)
+    # consecutive windows share exactly `overlap_words`, so no text is lost at a seam
+    for previous, following in itertools.pairwise(chunks):
+        assert previous.split()[-8:] == following.split()[:8]
+
+
+def test_chunk_text_respects_size_budget() -> None:
+    chunks = chunk_text(" ".join(_words(500)), size_words=50, overlap_words=10)
+    assert all(len(chunk.split()) <= 50 for chunk in chunks)
+
+
+def test_chunk_text_survives_degenerate_overlap() -> None:
+    """An overlap >= size must still make progress and terminate."""
+    chunks = chunk_text(" ".join(_words(20)), size_words=5, overlap_words=5)
+    assert len(chunks) > 1
+    assert all(len(chunk.split()) <= 5 for chunk in chunks)
+
+
+# --------------------------------------------------------------------------- #
+# chunk_pages
+# --------------------------------------------------------------------------- #
+def test_chunks_never_cross_page_boundaries() -> None:
+    pages = [_page(120, 1, "p1_"), _page(120, 2, "p2_")]
+    chunks = chunk_pages(pages, size_words=40, overlap_words=10)
+
+    assert chunks
+    for chunk in chunks:
+        tokens = chunk.text.split()
+        assert all(token.startswith("p1_") for token in tokens) or all(
+            token.startswith("p2_") for token in tokens
+        )
+    assert {chunk.page for chunk in chunks} == {1, 2}
+
+
+def test_ordinals_are_global_and_zero_based() -> None:
+    pages = [_page(100, 1), _page(100, 2), _page(100, 3)]
+    chunks = chunk_pages(pages, size_words=30, overlap_words=5)
+
+    assert [chunk.ordinal for chunk in chunks] == list(range(len(chunks)))
+    assert chunks[0].ordinal == 0
+    # page numbers are non-decreasing across the global ordering
+    assert [chunk.page for chunk in chunks] == sorted(chunk.page for chunk in chunks)
+
+
+def test_page_and_heading_are_preserved() -> None:
+    pages = [Page(text=" ".join(_words(60)), number=7, heading="Relativity")]
+    chunks = chunk_pages(pages, size_words=20, overlap_words=4)
+
+    assert len(chunks) > 1
+    assert all(chunk.page == 7 for chunk in chunks)
+    assert all(chunk.heading == "Relativity" for chunk in chunks)
+
+
+def test_short_tail_is_merged_into_previous_chunk() -> None:
+    # 35 words with 20-word windows and no overlap -> 20 + 15 words; the 15-word
+    # tail is below MIN_CHUNK_WORDS and must be folded into the previous chunk.
+    pages = [_page(35, 1)]
+    chunks = chunk_pages(pages, size_words=20, overlap_words=0)
+
+    assert len(chunks) == 1
+    assert len(chunks[0].text.split()) == 35
+
+
+def test_short_first_chunk_of_page_is_kept() -> None:
+    """A short chunk with no previous chunk on its page cannot be merged."""
+    pages = [_page(5, 1, "a_"), _page(60, 2, "b_")]
+    chunks = chunk_pages(pages, size_words=20, overlap_words=0)
+
+    first = chunks[0]
+    assert first.page == 1
+    assert len(first.text.split()) == 5
+    # and it did not absorb page 2 content
+    assert all(token.startswith("a_") for token in first.text.split())
+
+
+def test_merge_never_crosses_a_page_boundary() -> None:
+    """A short chunk at the end of page 1 must not merge into page 2."""
+    pages = [_page(25, 1, "a_"), _page(25, 2, "b_")]
+    chunks = chunk_pages(pages, size_words=20, overlap_words=0)
+
+    for chunk in chunks:
+        tokens = chunk.text.split()
+        assert all(token.startswith("a_") for token in tokens) or all(
+            token.startswith("b_") for token in tokens
+        )
+
+
+def test_empty_pages_are_skipped() -> None:
+    pages = [
+        Page(text="", number=1),
+        Page(text="   ", number=2),
+        _page(40, 3),
+    ]
+    chunks = chunk_pages(pages, size_words=20, overlap_words=5)
+
+    assert chunks
+    assert all(chunk.page == 3 for chunk in chunks)
+
+
+def test_no_pages_yields_no_chunks() -> None:
+    assert chunk_pages([]) == []
+
+
+def test_min_chunk_words_constant_is_sane() -> None:
+    assert MIN_CHUNK_WORDS == 20
+
+
+# --------------------------------------------------------------------------- #
+# estimate_tokens
+# --------------------------------------------------------------------------- #
+def test_estimate_tokens_heuristic() -> None:
+    assert estimate_tokens("") == 0
+    assert estimate_tokens("abcd") == 1
+    assert estimate_tokens("a" * 40) == 10
+    assert estimate_tokens("a" * 41) == 11

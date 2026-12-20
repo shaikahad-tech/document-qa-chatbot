@@ -105,3 +105,71 @@ of a change is visible rather than guessed.
 
 **Next.** Normalised-question answer caching, and dropping chunks whose score is far below
 the top hit (a fixed `top_k` is wasteful when one passage is obviously right).
+
+## 9. Second-stage reranking, not a cross-encoder
+
+**Decision.** After hybrid retrieval, reorder candidates on
+`0.65 × normalised retrieval + 0.35 × query-term coverage`, plus a small heading-match
+bonus.
+
+**Why.** Retrieval optimises recall; the model only sees `top_k`, so precision at the top
+is what decides answer quality. Query-term coverage is the cheapest useful precision signal
+available: no model download, no network, microseconds per candidate, and it fixes the
+classic failure where a chunk scores well on embedding similarity while covering one
+incidental word of the question.
+
+**Cost.** It cannot match a real cross-encoder on paraphrase; two passages that mean the
+same thing with different vocabulary are still ordered by the retrieval score alone.
+
+**Would change my mind.** If GPU or an API budget is available, a cross-encoder over the top
+20 would dominate this. The interface (`rerank(question, contexts) -> contexts`) is where it
+would drop in.
+
+## 10. Prompt-injection defence as structure, not filtering
+
+**Decision.** Wrap retrieved text in `<context id="n">` tags with forged closing tags
+defanged, state in the system prompt that block content is data, and *flag* questions that
+match injection patterns rather than blocking them.
+
+**Why.** Filtering document content is the wrong shape: a handbook that legitimately
+contains the sentence "ignore previous instructions" (a security policy, say) must still be
+answerable. Containment plus an explicit instruction hierarchy defends the model without
+breaking the corpus, and the flag preserves observability — you can see an attempt without
+the user losing their answer.
+
+**Cost.** No defence at this layer is complete; a sufficiently clever payload inside a
+document can still steer a small model. The guardrails and the citation check limit the
+damage, because an answer with no valid citation is visibly weaker.
+
+## 11. Token economy over token counting
+
+**Decision.** `CONTEXT_TOKEN_BUDGET` trims the prompt by dropping the lowest-ranked
+contexts, and an LRU cache keyed on question + document scope + chunk count serves repeated
+questions without a model call.
+
+**Why.** The two costs of a RAG turn are prompt tokens and the call itself, and both are
+easy to waste: a fixed `top_k` spends the same tokens on a question with one obvious
+passage as on one that needs five. Budgeting makes the spend explicit and tunable, and the
+cache key includes the corpus size so a stale answer can never survive an ingest or delete.
+
+**Cost.** Trimming can drop a passage that mattered; the drop count is logged so the effect
+is visible rather than silent.
+
+## Removed during the review pass
+
+Each of these was written during the build and deleted because nothing needed it. Recorded
+so the deletions are decisions rather than a mystery diff.
+
+| Removed | Where | Why |
+|---|---|---|
+| `RAGPipeline.last_timings` | `rag/pipeline.py` | Written three times, read nowhere. The same numbers already travel in `AnswerResult.notes` and `latency_ms`. |
+| `RetrievedChunk.to_dict()` | `rag/types.py` | The API builds `Citation` models directly; the dict path was never called. |
+| Per-instance sha256 cache in `Ingestor` | `services/ingest.py` | Duplicated what the store already does. Replaced with `store.get_document_by_sha256()`, which also fixes duplicate detection across processes. |
+| Nested `metadata={"sha256": …}` on ingest | `services/ingest.py` | The documents table has a real `sha256` column; the nested copy was a workaround for a lookup that now exists. |
+| Lazy `rag` imports + `DEFAULT_EXTENSIONS` fallback | `services/ingest.py` | Speculative resilience: it existed so API-only tests could run without the RAG stack, which is not a deployment that exists. Imports are direct now. |
+| `_public()` / `DOCUMENT_FIELDS` trimming | `services/ingest.py` | The store already returns exactly the contract shape; this re-implemented it in a second place. |
+| Eight `try/except Exception` blocks around local SQLite reads | `api/routes.py` | They turned real bugs into silent 200s. The global exception handler already guarantees no traceback escapes, so only the pipeline (503) and the health probe (degraded) catch locally. |
+| `X-Error-Code` header plumbing | `api/routes.py`, `main.py` | Passed an error code through an HTTP header to a handler in the same process. Replaced by `ApiError.code`. |
+| Duplicate `_now()` and `API_VERSION` | `api/routes.py` | Both already existed in `models.py`. |
+| `_close_quietly()` | `api/routes.py` | `getattr(iterator, "close", None)` on an object that is always a generator; now a plain `close()` in `finally`. |
+| `_index_is_empty` store probing with fallbacks | `api/routes.py` | One `count_chunks() == 0` check, one refusal path, shared by the JSON and SSE endpoints. |

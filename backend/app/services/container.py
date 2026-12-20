@@ -13,7 +13,8 @@ from typing import Any
 
 from fastapi import Request
 
-from ..config import Settings, settings as default_settings
+from ..config import Settings
+from ..config import settings as default_settings
 
 logger = logging.getLogger(__name__)
 

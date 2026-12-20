@@ -1,0 +1,199 @@
+{
+  "suite": "relativity-golden-qa",
+  "version": 1,
+  "document": {
+    "title": "Relativity: The Special and General Theory",
+    "author": "Albert Einstein",
+    "translator": "Robert W. Lawson",
+    "source": "Project Gutenberg eBook 30155 (public domain)",
+    "expected_filename": "data/samples/relativity.txt"
+  },
+  "notes": [
+    "Every expected_answer and every answer_keyword is grounded in the Gutenberg text of ebook 30155.",
+    "answer_keywords are literal (case-insensitive) substrings taken from the sentence that carries the fact, so an extractive or a generative answer can both satisfy them.",
+    "For type=unanswerable the answer_keywords describe a correct refusal, not a factual answer.",
+    "gold_section is a distinctive phrase from the source; the eval harness normalises whitespace before matching it against retrieved chunk text."
+  ],
+  "items": [
+    {
+      "id": "q01",
+      "question": "What value does the book give for the velocity of light propagated in empty space?",
+      "expected_answer": "Light is propagated in straight lines with a velocity c = 300,000 km./sec. Einstein notes that every child at school knows this.",
+      "answer_keywords": [
+        "300,000",
+        "km",
+        "straight lines"
+      ],
+      "gold_section": "propagation takes place in straight lines with a velocity",
+      "type": "factual"
+    },
+    {
+      "id": "q02",
+      "question": "What part does the velocity c play for a real body, according to the theory of relativity?",
+      "expected_answer": "c plays the part of a limiting velocity, which can neither be reached nor exceeded by any real body.",
+      "answer_keywords": [
+        "limiting velocity",
+        "neither be reached nor exceeded",
+        "real body"
+      ],
+      "gold_section": "which can neither be reached nor exceeded by any real body",
+      "type": "definition"
+    },
+    {
+      "id": "q03",
+      "question": "Are two events that are simultaneous with respect to the railway embankment also simultaneous with respect to the train?",
+      "expected_answer": "No. Events which are simultaneous with reference to the embankment are not simultaneous with respect to the train, and vice versa: this is the relativity of simultaneity.",
+      "answer_keywords": [
+        "not simultaneous",
+        "embankment",
+        "train"
+      ],
+      "gold_section": "Events which are simultaneous with reference to the embankment are not simultaneous",
+      "type": "definition"
+    },
+    {
+      "id": "q04",
+      "question": "In the lightning and train thought experiment, which flash does the observer sitting in the train see first?",
+      "expected_answer": "The observer travelling with the train hastens towards the beam coming from B and rides ahead of the beam from A, so he sees the flash from B earlier than the flash from A.",
+      "answer_keywords": [
+        "beam of light",
+        "earlier",
+        "observer"
+      ],
+      "gold_section": "the observer will see the beam of light emitted from",
+      "type": "reasoning"
+    },
+    {
+      "id": "q05",
+      "question": "What happens to a clock that is moving with a velocity relative to the reference-body from which it is judged?",
+      "expected_answer": "As a consequence of its motion the clock goes more slowly than when it is at rest.",
+      "answer_keywords": [
+        "goes more slowly",
+        "clock",
+        "at rest"
+      ],
+      "gold_section": "the clock goes more slowly than when at rest",
+      "type": "factual"
+    },
+    {
+      "id": "q06",
+      "question": "What happens to a rigid measuring-rod that moves in the direction of its length with a velocity v?",
+      "expected_answer": "The rigid rod is shorter when in motion than when at rest, and the more quickly it moves the shorter it is.",
+      "answer_keywords": [
+        "shorter when in motion",
+        "shorter is the rod",
+        "at rest"
+      ],
+      "gold_section": "The rigid rod is thus shorter when in motion than when at rest",
+      "type": "factual"
+    },
+    {
+      "id": "q07",
+      "question": "What follows from the observed fact that the acceleration of a falling body is independent of its nature and condition?",
+      "expected_answer": "The ratio of the gravitational to the inertial mass must be the same for all bodies, so that by a suitable choice of units the two masses are made equal.",
+      "answer_keywords": [
+        "gravitational",
+        "inertial mass",
+        "same for all bodies"
+      ],
+      "gold_section": "the ratio of the gravitational to the inertial mass must likewise be the same",
+      "type": "reasoning"
+    },
+    {
+      "id": "q08",
+      "question": "How large is the observed rotation of the ellipse of Mercury's orbit, and what does the general theory of relativity say about it?",
+      "expected_answer": "The rotary movement of Mercury's orbital ellipse is 43 seconds of arc per century; classical mechanics can explain it only with improbable hypotheses, whereas the general theory of relativity predicts exactly this rotation.",
+      "answer_keywords": [
+        "Mercury",
+        "43 seconds of arc",
+        "per century"
+      ],
+      "gold_section": "43 seconds of arc per century",
+      "type": "factual"
+    },
+    {
+      "id": "q09",
+      "question": "By how much should a ray of light passing close to the sun be deflected, and how was that prediction tested?",
+      "expected_answer": "The estimated deflection for light rays passing the sun at grazing incidence is 1.7 seconds of arc; it was tested by photographing the stars near the sun during a total eclipse, and confirmed in the eclipse of 29 May 1919.",
+      "answer_keywords": [
+        "1.7 seconds of arc",
+        "grazing incidence",
+        "eclipse"
+      ],
+      "gold_section": "1.7 seconds of arc",
+      "type": "factual"
+    },
+    {
+      "id": "q10",
+      "question": "Why is the world of physical phenomena, in Minkowski's sense, a four-dimensional space-time continuum?",
+      "expected_answer": "Because it is composed of individual events, each described by four numbers: three space co-ordinates x, y, z and a time co-ordinate t. Every event has neighbouring events arbitrarily close to it, which is what makes the world a continuum.",
+      "answer_keywords": [
+        "four-dimensional",
+        "space-time",
+        "continuum"
+      ],
+      "gold_section": "the world in which we live is a four-dimensional space-time continuum",
+      "type": "definition"
+    },
+    {
+      "id": "q11",
+      "question": "What quotient does an observer on the rotating disc obtain when he divides the measured circumference of the disc by its diameter?",
+      "expected_answer": "He does not obtain the familiar number pi = 3.14..., but a larger number, which proves that the propositions of Euclidean geometry cannot hold exactly on the rotating disc.",
+      "answer_keywords": [
+        "3.14",
+        "larger number",
+        "quotient"
+      ],
+      "gold_section": "he will not obtain as quotient the familiar number",
+      "type": "reasoning"
+    },
+    {
+      "id": "q12",
+      "question": "What does the book say about the equation E = mc2?",
+      "expected_answer": "The term mc2 is nothing else than the energy possessed by the body before it absorbed the energy E0; the equation E = mc2 has been thoroughly proved time and again since 1920.",
+      "answer_keywords": [
+        "E = mc2",
+        "equation",
+        "proved"
+      ],
+      "gold_section": "The equation E = mc2 has been thoroughly proved",
+      "type": "factual"
+    },
+    {
+      "id": "q13",
+      "question": "What does the general theory of relativity predict about spectral lines produced at the surface of a star?",
+      "expected_answer": "A displacement towards the red, as compared with the spectral lines of the same element produced at the surface of the earth; for the sun the predicted displacement is about two millionths of the wave-length.",
+      "answer_keywords": [
+        "displacement towards the red",
+        "spectral lines",
+        "surface of stars"
+      ],
+      "gold_section": "a displacement towards the red ought to take place for spectral lines",
+      "type": "factual"
+    },
+    {
+      "id": "q14",
+      "question": "What does the book say about quantum chromodynamics and the colour charge of quarks?",
+      "expected_answer": "The book does not treat quantum chromodynamics or quark colour charge at all, so a correct system refuses: it says it could not find that in the provided document.",
+      "answer_keywords": [
+        "could not find that in the provided document",
+        "could not find",
+        "provided document"
+      ],
+      "gold_section": "the special theory of relativity",
+      "type": "unanswerable"
+    },
+    {
+      "id": "q15",
+      "question": "What is the half-life of carbon-14, and how is it used to date organic remains?",
+      "expected_answer": "The book says nothing about carbon-14 or radiocarbon dating, so a correct system refuses: it says it could not find that in the provided document.",
+      "answer_keywords": [
+        "could not find that in the provided document",
+        "could not find",
+        "provided document"
+      ],
+      "gold_section": "the general theory of relativity",
+      "type": "unanswerable"
+    }
+  ]
+}

@@ -18,8 +18,11 @@ target-version = "py311"
 exclude = [".venv", "data"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
-ignore = ["E501"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501", "B008"]  # B008: Depends()/File() in defaults is the FastAPI idiom
+
+[tool.ruff.lint.per-file-ignores]
+"backend/tests/*" = ["E402"]  # sys.path bootstrap must precede app imports
 
 [tool.pytest.ini_options]
 testpaths = ["backend/tests"]
