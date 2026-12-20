@@ -1,8 +1,34 @@
-"""Hybrid retriever: dense cosine + lexical overlap, fused and deduplicated.
+"""Hybrid retriever: dense cosine recall plus lexical recall, one score.
 
-Score fusion is a fixed linear blend (``0.75 * dense + 0.25 * lexical``) where
-the lexical side is min-max style normalised by the best lexical score in the
-candidate set, so the two scales are comparable without a learned weight.
+Scoring contract
+----------------
+``settings.min_score`` is a floor on the **dense (cosine) similarity** between
+the query embedding and a chunk embedding, and :attr:`RetrievedChunk.score` is
+exactly that cosine similarity. The two are therefore always the same quantity:
+every consumer (``guardrails.enforce``, ``RAGPipeline._below_floor``) compares
+``score`` against ``min_score`` and gets the answer the docs promise.
+
+A chunk is returned only when its embedding similarity reaches the floor.
+
+**Ranking and the floor are two different questions**, and conflating them was a
+real regression (measured: hit-rate@5 fell from 1.000 to 0.692 when the lexical
+signal was dropped from the ordering):
+
+* the *floor* asks "is this passage about the question at all?" — that is the
+  cosine, and only the cosine, because a lexical score has no absolute scale;
+* the *order* asks "which of these passages is most useful?" — that is a blend
+  of cosine and IDF term overlap, because embeddings lose exact tokens (policy
+  numbers, error codes, table figures) and term overlap recovers them.
+
+So ``score`` is the cosine and ``min_score`` filters on it, while ordering uses
+``RANK_DENSE_WEIGHT * cosine + RANK_LEXICAL_WEIGHT * normalised lexical``.
+``dense_score`` and ``lexical_score`` are both kept on :class:`RetrievedChunk`
+for the debug payload.
+
+This matters because a lexical score is *relative*: any normalisation that
+scales the best term match to 1.0 makes "shares one query token, unrelated
+otherwise" look like a strong hit, and a chunk with zero embedding similarity
+would then clear a 0.15 floor it should never have cleared.
 
 ``retrieve`` never raises: an empty index, a blank question or a failing
 embedder all yield ``[]`` with a note in :meth:`Retriever.last_debug`, because
@@ -22,16 +48,18 @@ from .types import RetrievedChunk
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["DENSE_WEIGHT", "LEXICAL_WEIGHT", "Retriever"]
-
-DENSE_WEIGHT = 0.75
-LEXICAL_WEIGHT = 0.25
+__all__ = ["Retriever"]
 
 #: Candidate pool multiplier: fetch this many times ``top_k`` from each side
-#: before fusing, so a chunk that is strong on only one signal still surfaces.
+#: before ranking, so a chunk that is strong on only one signal still surfaces.
 CANDIDATE_MULTIPLIER = 4
 MIN_CANDIDATES = 10
 MAX_TOP_K = 50
+
+#: Ordering weights. The floor is *not* applied to this blend: see the module
+#: docstring. Tuned against eval/golden_qa.json (see eval/README.md).
+RANK_DENSE_WEIGHT = 0.75
+RANK_LEXICAL_WEIGHT = 0.25
 
 
 class Retriever:
@@ -57,7 +85,11 @@ class Retriever:
         top_k: int | None = None,
         document_ids: list[str] | None = None,
     ) -> list[RetrievedChunk]:
-        """Retrieve the best chunks for ``question``."""
+        """Retrieve the best chunks for ``question``.
+
+        Returns only chunks whose dense cosine similarity to the question is at
+        least ``settings.min_score``, best first.
+        """
         started = time.perf_counter()
         k = self._clamp_top_k(top_k)
         min_score = float(self.settings.min_score)
@@ -73,21 +105,15 @@ class Retriever:
 
         try:
             candidates = max(k * CANDIDATE_MULTIPLIER, MIN_CANDIDATES)
-            fused = self._fuse(text, candidates, document_ids)
+            pool = self._candidate_pool(text, candidates, document_ids)
         except Exception as exc:
             logger.warning("retrieval failed: %s: %s", type(exc).__name__, exc)
             debug["notes"] = [f"retrieval error: {type(exc).__name__}"]
             return self._finish(debug, [], started)
 
-        debug["candidates"] = fused["candidate_count"]
-        results = [
-            chunk
-            for chunk in fused["chunks"]
-            if chunk.score >= min_score
-        ]
-        results.sort(key=lambda chunk: (-chunk.score, chunk.ordinal))
-        results = results[:k]
-        debug["scores"] = [round(chunk.score, 4) for chunk in results]
+        debug["candidates"] = pool["candidate_count"]
+        # The floor is the dense cosine floor; ``score`` is that same cosine.
+        results = [chunk for chunk in pool["chunks"] if chunk.score >= min_score][:k]
         return self._finish(debug, results, started)
 
     def last_debug(self) -> dict:
@@ -97,13 +123,18 @@ class Retriever:
     # ------------------------------------------------------------------ #
     # internals
     # ------------------------------------------------------------------ #
-    def _fuse(
+    def _candidate_pool(
         self,
         question: str,
         candidates: int,
         document_ids: list[str] | None,
     ) -> dict[str, Any]:
-        """Run both signals, merge by chunk id, and blend the scores."""
+        """Dense hits, plus lexical hits in hybrid mode, deduplicated by chunk id.
+
+        Every returned chunk carries its dense cosine in ``score`` (and in
+        ``dense_score``) and its lexical score in ``lexical_score``; the list is
+        ordered by dense score, with the lexical score breaking ties.
+        """
         query_vector = self.embedder.embed_query(question)
         dense_results: list[RetrievedChunk] = self.store.search(
             query_vector,
@@ -112,17 +143,10 @@ class Retriever:
             min_score=0.0,
         )
 
-        lexical_results: list[RetrievedChunk] = []
-        if self.settings.hybrid_search:
-            lexical_results = self.store.keyword_search(
-                question,
-                top_k=candidates,
-                document_ids=document_ids,
-            )
-
         merged: dict[str, RetrievedChunk] = {}
         for chunk in dense_results:
-            # copy so a store-side object is never mutated by fusion
+            # A store may report the cosine only in ``score``; keep both in sync.
+            dense = chunk.dense_score or chunk.score
             merged[chunk.chunk_id] = RetrievedChunk(
                 chunk_id=chunk.chunk_id,
                 document_id=chunk.document_id,
@@ -131,39 +155,57 @@ class Retriever:
                 ordinal=chunk.ordinal,
                 page=chunk.page,
                 heading=chunk.heading,
-                score=chunk.dense_score or chunk.score,
-                dense_score=chunk.dense_score or chunk.score,
+                score=dense,
+                dense_score=dense,
                 lexical_score=0.0,
             )
 
-        for chunk in lexical_results:
-            existing = merged.get(chunk.chunk_id)
-            if existing is None:
-                merged[chunk.chunk_id] = RetrievedChunk(
-                    chunk_id=chunk.chunk_id,
-                    document_id=chunk.document_id,
-                    document_title=chunk.document_title,
-                    text=chunk.text,
-                    ordinal=chunk.ordinal,
-                    page=chunk.page,
-                    heading=chunk.heading,
-                    score=chunk.lexical_score,
-                    dense_score=0.0,
-                    lexical_score=chunk.lexical_score,
-                )
-            else:
-                existing.lexical_score = chunk.lexical_score
+        if self.settings.hybrid_search:
+            lexical_results = self.store.keyword_search(
+                question,
+                top_k=candidates,
+                document_ids=document_ids,
+            )
+            for chunk in lexical_results:
+                existing = merged.get(chunk.chunk_id)
+                if existing is None:
+                    # No vector match, so no cosine: score 0, below any floor > 0.
+                    merged[chunk.chunk_id] = RetrievedChunk(
+                        chunk_id=chunk.chunk_id,
+                        document_id=chunk.document_id,
+                        document_title=chunk.document_title,
+                        text=chunk.text,
+                        ordinal=chunk.ordinal,
+                        page=chunk.page,
+                        heading=chunk.heading,
+                        score=0.0,
+                        dense_score=0.0,
+                        lexical_score=chunk.lexical_score,
+                    )
+                else:
+                    existing.lexical_score = chunk.lexical_score
 
-        best_lexical = max((chunk.lexical_score for chunk in merged.values()), default=0.0)
-        for chunk in merged.values():
-            if self.settings.hybrid_search:
-                lexical_norm = chunk.lexical_score / best_lexical if best_lexical > 0 else 0.0
-                chunk.score = DENSE_WEIGHT * chunk.dense_score + LEXICAL_WEIGHT * lexical_norm
-            else:
-                chunk.score = chunk.dense_score
-
-        chunks = sorted(merged.values(), key=lambda item: (-item.score, item.ordinal))
+        chunks = self._rank(list(merged.values()))
         return {"chunks": chunks, "candidate_count": len(merged)}
+
+    @staticmethod
+    def _rank(chunks: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        """Order by the dense/lexical blend, leaving ``score`` as the cosine.
+
+        The lexical term is normalised against the best lexical hit in this
+        candidate set, which is why it may only ever influence ordering: a
+        relative score cannot be compared against an absolute floor.
+        """
+        best_lexical = max((chunk.lexical_score for chunk in chunks), default=0.0)
+        for chunk in chunks:
+            lexical = chunk.lexical_score / best_lexical if best_lexical > 0 else 0.0
+            chunk.rank_score = (
+                RANK_DENSE_WEIGHT * chunk.dense_score + RANK_LEXICAL_WEIGHT * lexical
+            )
+        return sorted(
+            chunks,
+            key=lambda item: (-item.rank_score, -item.score, item.ordinal),
+        )
 
     def _clamp_top_k(self, top_k: int | None) -> int:
         raw = top_k if top_k is not None else self.settings.top_k

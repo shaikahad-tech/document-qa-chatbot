@@ -140,9 +140,9 @@ def test_upload_rejects_unsupported_extension(tmp_path: Path) -> None:
     with client_for(tmp_path) as (client, _settings):
         response = upload(client, "archive.zip", b"PK\x03\x04payload", "application/zip")
 
-        assert response.status_code == 400
+        assert response.status_code == 415
         body = response.json()
-        assert body["code"] == "bad_request"
+        assert body["code"] == "unsupported_media_type"
         assert ".zip" in body["detail"]
         assert "Traceback" not in response.text
         assert client.get("/api/documents").json()["documents"] == []

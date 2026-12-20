@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import json
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -140,6 +142,9 @@ def test_chat_with_debug_returns_retrieval_debug(tmp_path: Path) -> None:
         assert debug["strategy"]
         assert debug["top_k"] >= 1
         assert isinstance(debug["scores"], list)
+        # fix 9: timing/guardrail notes are reachable through the debug payload
+        assert any(note.startswith("retrieval_ms=") for note in debug["notes"])
+        assert any(note.startswith("total_ms=") for note in debug["notes"])
 
 
 def test_chat_reuses_an_existing_conversation(tmp_path: Path) -> None:
@@ -211,8 +216,16 @@ def test_chat_rejects_a_blank_question(tmp_path: Path) -> None:
     with client_for(tmp_path) as (client, _settings):
         response = client.post("/api/chat", json={"question": "   "})
 
-        assert response.status_code == 422
-        assert response.json()["code"] == "validation_error"
+        assert response.status_code == 400
+        assert response.json()["code"] == "bad_request"
+
+
+def test_chat_stream_rejects_a_blank_question_with_json(tmp_path: Path) -> None:
+    with client_for(tmp_path) as (client, _settings):
+        response = client.post("/api/chat/stream", json={"question": ""})
+
+        assert response.status_code == 400
+        assert response.json()["code"] == "bad_request"
 
 
 # --------------------------------------------------------------------------- #
@@ -247,6 +260,9 @@ def test_chat_stream_emits_sse_frames_ending_with_done(tmp_path: Path) -> None:
         assert done["conversation_id"]
         assert done["message_id"]
         assert "grounded" in done
+        assert done["answer"]
+        assert done["refused"] is False
+        assert done["degraded"] is False
 
         tokens = "".join(e["text"] for e in events if e["type"] == "token")
         assert tokens.strip()
@@ -267,6 +283,8 @@ def test_chat_stream_without_documents_refuses(tmp_path: Path) -> None:
         assert "could not find" in events[0]["text"].lower()
         assert events[-1]["type"] == "done"
         assert events[-1]["grounded"] is False
+        assert events[-1]["refused"] is True
+        assert events[-1]["answer"] == events[0]["text"]
 
 
 def test_chat_stream_with_unknown_conversation_is_json_404(tmp_path: Path) -> None:
@@ -338,7 +356,7 @@ def test_endpoints_use_the_container_from_app_state(tmp_path: Path) -> None:
         settings=settings,
         store=FakeStore(),
         embedder=SimpleNamespace(name="fake-embedder"),
-        retriever=SimpleNamespace(last_debug=lambda: {}),
+        retriever=SimpleNamespace(),
         generator=SimpleNamespace(model="fake-model"),
         pipeline=SimpleNamespace(),
         ingestor=SimpleNamespace(),
@@ -399,6 +417,17 @@ def test_feedback_is_accepted(tmp_path: Path) -> None:
         assert response.json() == {"ok": True}
 
 
+def test_feedback_for_an_unknown_message_is_404(tmp_path: Path) -> None:
+    with client_for(tmp_path) as (client, _settings):
+        response = client.post(
+            "/api/feedback", json={"message_id": "no-such-message", "rating": "up"}
+        )
+
+        assert response.status_code == 404
+        assert response.json()["code"] == "not_found"
+        assert "Traceback" not in response.text
+
+
 def test_feedback_rejects_an_invalid_rating(tmp_path: Path) -> None:
     with client_for(tmp_path) as (client, _settings):
         response = client.post(
@@ -417,3 +446,112 @@ def test_unknown_api_path_is_a_json_404(tmp_path: Path) -> None:
         body = response.json()
         assert body["code"] == "not_found"
         assert body["detail"]
+
+
+# --------------------------------------------------------------------------- #
+# regressions: threadpool streaming, citation parity, failed writes
+# --------------------------------------------------------------------------- #
+def test_concurrent_streams_do_not_block_the_event_loop(tmp_path: Path) -> None:
+    """Streams run off the event loop, so two of them (and a probe) interleave.
+
+    Conversation resolution is a SQLite write and the pipeline is blocking; if
+    either ran on the loop, the second stream could not even start and
+    ``/api/health`` would wait for both.
+    """
+
+    class SlowPipeline:
+        def stream_answer(self, *args, **kwargs):
+            yield {"type": "citations", "citations": []}
+            for index in range(3):
+                time.sleep(0.2)
+                yield {"type": "token", "text": f"w{index} "}
+            yield {
+                "type": "done",
+                "answer": "w0 w1 w2 ",
+                "grounded": True,
+                "refused": False,
+                "degraded": False,
+                "usage": {},
+                "message_id": "slow-message",
+                "conversation_id": "slow-conversation",
+                "latency_ms": 600,
+            }
+
+    class SlowStore:
+        """Delegates everything but makes the conversation write slow."""
+
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def create_conversation(self, title: str = "New conversation") -> str:
+            time.sleep(0.6)
+            return self._inner.create_conversation(title)
+
+        def __getattr__(self, name: str):
+            return getattr(self._inner, name)
+
+    with client_for(tmp_path) as (client, _settings):
+        upload(client, "relativity.txt", PARAGRAPH)
+        container = client.app.state.container
+        container.pipeline = SlowPipeline()
+        container.store = SlowStore(container.store)
+
+        bodies: dict[str, str] = {}
+
+        def run_stream(name: str) -> None:
+            with client.stream(
+                "POST", "/api/chat/stream", json={"question": "What is relativity?"}
+            ) as response:
+                bodies[name] = "".join(response.iter_text())
+
+        streamers = [threading.Thread(target=run_stream, args=(name,)) for name in ("a", "b")]
+        for streamer in streamers:
+            streamer.start()
+        time.sleep(0.1)  # both streams are now inside the slow conversation write
+
+        started = time.monotonic()
+        health = client.get("/api/health")
+        elapsed = time.monotonic() - started
+        for streamer in streamers:
+            streamer.join()
+
+        assert health.status_code == 200
+        assert elapsed < 0.4, f"health waited {elapsed:.2f}s for the streams"
+        for name in ("a", "b"):
+            frames = parse_sse(bodies[name])
+            assert frames[-1] == "[DONE]"
+            assert "".join(f["text"] for f in frames[:-1] if f["type"] == "token") == "w0 w1 w2 "
+
+
+def test_chat_and_the_stored_message_agree_on_citations(tmp_path: Path) -> None:
+    """One payload builder: the wire list and the transcript must match exactly."""
+    with client_for(tmp_path) as (client, _settings):
+        upload(client, "relativity.txt", PARAGRAPH * 3)
+
+        body = client.post(
+            "/api/chat", json={"question": "What does general relativity describe?"}
+        ).json()
+        conversation = client.get(f"/api/conversations/{body['conversation_id']}").json()
+        stored = conversation["messages"][1]["citations"]
+
+        assert body["citations"] == stored
+        for citation in body["citations"]:
+            assert len(citation["snippet"]) <= 243  # 240 chars + the ellipsis
+
+
+def test_chat_reports_a_failed_write_as_503(tmp_path: Path) -> None:
+    """A turn that could not be persisted must not be answered with a 200."""
+    with client_for(tmp_path) as (client, _settings):
+        upload(client, "relativity.txt", PARAGRAPH)
+        container = client.app.state.container
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("disk full")
+
+        container.store.add_message = boom
+
+        response = client.post("/api/chat", json={"question": "What is relativity?"})
+
+        assert response.status_code == 503
+        assert response.json()["code"] == "service_unavailable"
+        assert "disk full" not in response.text

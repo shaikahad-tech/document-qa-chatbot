@@ -109,7 +109,8 @@ def test_health_degrades_when_the_store_fails(tmp_path: Path) -> None:
     with TestClient(app, raise_server_exceptions=False) as client:
         response = client.get("/api/health")
 
-        assert response.status_code == 200
+        # A dead store is not a healthy service: orchestration keys on the code.
+        assert response.status_code == 503
         body = response.json()
         assert body["status"] == "degraded"
         assert body["db"] == "error"
@@ -154,7 +155,7 @@ def test_root_returns_friendly_503_without_index(tmp_path: Path, monkeypatch) ->
 # --------------------------------------------------------------------------- #
 def test_validation_errors_use_the_error_response_model(tmp_path: Path) -> None:
     with client_for(tmp_path) as (client, _settings):
-        response = client.post("/api/chat", json={"question": ""})
+        response = client.post("/api/chat", json={"question": "ok", "top_k": 99})
 
         assert response.status_code == 422
         body = response.json()

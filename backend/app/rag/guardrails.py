@@ -3,42 +3,53 @@
 Two jobs, both cheap and deterministic:
 
 1. **Citation hygiene** - the model is told to cite ``[n]`` where ``n`` is a
-   context number in ``1..len(contexts)``. Models drift; a ``[9]`` when only
-   three contexts were supplied is a hallucinated source. Such markers are
-   removed (and reported in ``notes``) so the UI never renders a citation
-   that points nowhere.
+   context number in ``1..len(contexts)``. Models drift: a ``[9]`` when only
+   three contexts were supplied is a hallucinated source, and Gemini routinely
+   groups several numbers into one marker (``[1, 2]``). Every marker is parsed
+   with :data:`CITATION_RE`, which matches a whole group, and only the indices
+   outside ``1..len(contexts)`` are dropped - a group keeps the numbers that
+   really exist. Anything left behind by a removal is reported in ``notes`` so
+   the UI never renders a citation that points nowhere.
 2. **Grounding verdict** - an answer is *grounded* only when it is non-empty,
    is not the refusal sentence, and at least one retrieved context scored
-   above ``min_score``. When nothing scored above the floor the answer is
-   replaced by :data:`REFUSAL`: an unsupported question deserves a clean
-   refusal rather than a confident guess.
+   above ``min_score`` (a dense cosine floor, see :mod:`app.rag.retriever`).
+   When nothing scored above the floor the answer is replaced by
+   :data:`REFUSAL`: an unsupported question deserves a clean refusal rather
+   than a confident guess.
 """
 
 from __future__ import annotations
 
-import logging
 import re
 
 from .types import RetrievedChunk
 
-logger = logging.getLogger(__name__)
-
-__all__ = ["REFUSAL", "enforce", "strip_invalid_citations"]
+__all__ = ["CITATION_RE", "REFUSAL", "enforce", "strip_invalid_citations"]
 
 #: Exact sentence the model must use when the context does not support an answer.
 REFUSAL = "I could not find that in the provided document."
 
-_CITATION_RE = re.compile(r"\[\s*(-?\d{1,3})\s*\]")
+#: A citation marker: one or more context numbers in square brackets, e.g.
+#: ``[1]``, ``[1, 2]``, ``[1,2,3]``. Indices are signed so that ``[-1]`` and
+#: ``[0]`` are recognised (and rejected) rather than silently left in the text.
+#: The shared pattern for the whole stack - a checker that only matches a single
+#: ``[n]`` lets every grouped marker through.
+CITATION_RE = re.compile(r"\[\s*(-?\d{1,3}(?:\s*,\s*-?\d{1,3})*)\s*\]")
+
+#: Splits the captured group (``"1, 2"``) into its individual numbers.
+_INDEX_RE = re.compile(r"-?\d{1,3}")
 #: Collapses the double spaces / dangling punctuation left behind by a removal.
 _SPACE_RE = re.compile(r"[ \t]{2,}")
 _DANGLING_PUNCT_RE = re.compile(r"\s+([,.;:])")
 
 
 def strip_invalid_citations(answer: str, n_contexts: int) -> tuple[str, list[str]]:
-    """Remove ``[n]`` markers that fall outside ``1..n_contexts``.
+    """Remove the citation indices that fall outside ``1..n_contexts``.
 
-    Returns the cleaned answer and human-readable notes describing what was
-    dropped. Valid markers are left untouched, in place.
+    A grouped marker keeps its valid indices: with two contexts ``[1, 9]``
+    becomes ``[1]`` and ``[7, 8]`` disappears entirely. Returns the cleaned
+    answer and human-readable notes describing what was dropped. Valid markers
+    are left untouched, in place.
     """
     notes: list[str] = []
     if not answer:
@@ -47,13 +58,16 @@ def strip_invalid_citations(answer: str, n_contexts: int) -> tuple[str, list[str
     removed: list[int] = []
 
     def _replace(match: re.Match[str]) -> str:
-        index = int(match.group(1))
-        if 1 <= index <= n_contexts:
+        indices = [int(number) for number in _INDEX_RE.findall(match.group(1))]
+        valid = [index for index in indices if 1 <= index <= n_contexts]
+        removed.extend(index for index in indices if not 1 <= index <= n_contexts)
+        if len(valid) == len(indices):
             return match.group(0)
-        removed.append(index)
-        return ""
+        if not valid:
+            return ""
+        return "[" + ", ".join(str(index) for index in valid) + "]"
 
-    cleaned = _CITATION_RE.sub(_replace, answer)
+    cleaned = CITATION_RE.sub(_replace, answer)
 
     if removed:
         unique = sorted(set(removed))
@@ -91,6 +105,11 @@ def enforce(
         notes.append("answer was only invalid citations; replaced with refusal")
         return REFUSAL, False, notes
 
+    # ``score`` is the dense cosine similarity, the same quantity the retriever
+    # floors on. The pipeline refuses earlier, but ``enforce`` is also called
+    # directly (and is the only check on any path that skips that pre-check), so
+    # it must not answer from contexts below the floor: a ``min_score`` argument
+    # that silently does nothing would be worse than no argument at all.
     best_score = max((context.score for context in contexts), default=0.0)
     if not contexts:
         notes.append("no contexts supplied")
@@ -105,7 +124,7 @@ def enforce(
         notes.append("model refused; normalised to the standard refusal sentence")
         return REFUSAL, False, notes
 
-    if not _CITATION_RE.search(cleaned):
+    if not CITATION_RE.search(cleaned):
         notes.append("answer carries no citation markers")
 
     return cleaned, True, notes

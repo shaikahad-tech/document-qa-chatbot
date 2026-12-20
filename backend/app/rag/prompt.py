@@ -8,13 +8,9 @@ encoded here, and the refusal sentence is imported from
 
 from __future__ import annotations
 
-import logging
-
 from .guardrails import REFUSAL
 from .safety import wrap_context
 from .types import RetrievedChunk
-
-logger = logging.getLogger(__name__)
 
 __all__ = ["SYSTEM_PROMPT", "build_messages", "build_prompt", "format_contexts"]
 
@@ -22,7 +18,7 @@ SYSTEM_PROMPT = f"""You are a careful document question-answering assistant.
 
 Rules you must follow exactly:
 1. Answer ONLY using the numbered context blocks provided by the user. You have no other knowledge.
-2. Cite the blocks you use with their number in square brackets, e.g. [1] or [2][3]. Every factual claim needs a citation.
+2. Cite the blocks you use with their number in square brackets, e.g. [1] or [1, 2]. Every factual claim needs a citation.
 3. If the context does not contain the answer, reply with exactly this sentence and nothing else: "{REFUSAL}"
 4. Never use outside knowledge, never guess, and never invent names, numbers, dates or quotations.
 5. When it helps, quote a short span from the context verbatim, in quotation marks, and cite it.

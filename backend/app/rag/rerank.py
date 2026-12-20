@@ -46,15 +46,11 @@ def coverage(question_terms: set[str], text: str) -> float:
     return len(question_terms & _terms(text)) / len(question_terms)
 
 
-def rerank(
-    question: str,
-    contexts: list[RetrievedChunk],
-    top_n: int | None = None,
-) -> list[RetrievedChunk]:
+def rerank(question: str, contexts: list[RetrievedChunk]) -> list[RetrievedChunk]:
     """Reorder ``contexts`` by blended retrieval + coverage score.
 
-    The original ``score`` is preserved (it is what ``min_score`` is calibrated
-    against); the blended value is written to ``rerank_score``.
+    The original ``score`` is preserved (it is the dense cosine similarity that
+    ``min_score`` floors on); the blended value is written to ``rerank_score``.
     """
     if not contexts:
         return []
@@ -73,5 +69,4 @@ def rerank(
         # the range, and the value is only ever used for ordering.
         context.rerank_score = round(blended, 4)
 
-    ordered = sorted(contexts, key=lambda item: (-item.rerank_score, -item.score))
-    return ordered[:top_n] if top_n else ordered
+    return sorted(contexts, key=lambda item: (-item.rerank_score, -item.score))

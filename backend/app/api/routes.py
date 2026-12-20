@@ -9,18 +9,23 @@ Only two things are caught locally: an unexpected failure of the answering
 pipeline (which becomes a 503 rather than a 500) and a failing store in the
 health probe (whose whole job is to report on a sick store). Everything else
 propagates to the global handler.
+
+Nothing request-scoped is read back off the shared container: the pipeline
+returns the message id, conversation id, retrieval debug and notes in its
+result, and the SSE stream runs entirely in the threadpool so a slow answer
+never blocks the event loop.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Iterable, Iterator
+from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from fastapi.responses import StreamingResponse
-from starlette.concurrency import run_in_threadpool
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from ..models import (
     API_VERSION,
@@ -42,6 +47,7 @@ from ..models import (
     SampleRequest,
     SamplesResponse,
 )
+from ..rag.pipeline import citation_payloads, conversation_title
 from ..services.container import Container, get_container
 from ..services.ingest import IngestionError, supported_extensions
 
@@ -87,39 +93,19 @@ class ApiError(HTTPException):
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-def _citations(contexts: Iterable[Any]) -> list[Citation]:
-    """Number contexts 1..n exactly as the prompt does."""
-    return [
-        Citation(
-            index=index,
-            chunk_id=context.chunk_id,
-            document_id=context.document_id,
-            document_title=context.document_title,
-            page=context.page,
-            heading=context.heading,
-            snippet=context.text[:400],
-            score=context.score,
-        )
-        for index, context in enumerate(contexts, start=1)
-    ]
-
-
 def _question(container: Container, payload: ChatRequest) -> str:
-    return payload.question.strip()[: container.settings.max_question_chars]
-
-
-def _title_from_question(question: str) -> str:
-    flat = " ".join(question.split())
-    if not flat:
-        return "New conversation"
-    return flat[:57] + "..." if len(flat) > 60 else flat
+    """The question to answer, or a 400 when the client sent a blank one."""
+    question = (payload.question or "").strip()[: container.settings.max_question_chars]
+    if not question:
+        raise ApiError(400, "The question must not be blank.")
+    return question
 
 
 def _resolve_conversation(
     container: Container, conversation_id: str | None, question: str
 ) -> str:
     if not conversation_id:
-        return container.store.create_conversation(_title_from_question(question))
+        return container.store.create_conversation(conversation_title(question))
     if container.store.get_conversation(conversation_id) is None:
         raise ApiError(404, "Conversation not found.")
     return conversation_id
@@ -137,17 +123,27 @@ def _persist_no_documents(
     return container.store.add_message(conversation_id, "assistant", NO_DOCUMENTS_ANSWER)
 
 
-def _debug(container: Container, result: Any) -> RetrievalDebug:
-    raw = container.retriever.last_debug()
+def _citations(result: Any) -> list[Citation]:
+    """The citations the answer actually used, from the one shared builder."""
+    return [
+        Citation.model_validate(payload)
+        for payload in citation_payloads(result.contexts, result.answer)
+    ]
+
+
+def _debug(result: Any) -> RetrievalDebug:
+    """Retrieval diagnostics carried by *this* result (never read off the container)."""
+    raw = result.retrieval_debug or {}
     return RetrievalDebug(
         strategy=str(raw.get("strategy") or "hybrid"),
         embedder=str(raw.get("embedder") or ""),
-        model=result.usage.model,
+        model=result.usage.model or str(raw.get("model") or ""),
         candidates=int(raw.get("candidates") or 0),
         top_k=int(raw.get("top_k") or 0),
         min_score=float(raw.get("min_score") or 0.0),
         scores=[float(score) for score in raw.get("scores") or []],
         latency_ms=result.latency_ms,
+        notes=[str(note) for note in result.notes],
     )
 
 
@@ -199,7 +195,10 @@ def _sse(payload: dict[str, Any]) -> str:
 # health
 # --------------------------------------------------------------------------- #
 @router.get("/health", response_model=HealthResponse, summary="Service health")
-def health(container: Container = Depends(get_container)) -> HealthResponse:
+def health(
+    response: Response,
+    container: Container = Depends(get_container),
+) -> HealthResponse:
     settings = container.settings
     documents = chunks = 0
     db = "ok"
@@ -209,6 +208,9 @@ def health(container: Container = Depends(get_container)) -> HealthResponse:
     except Exception:
         logger.exception("health probe could not reach the store")
         db = "error"
+    if db != "ok":
+        # A dead store is not a healthy service: orchestration keys on the code.
+        response.status_code = 503
     return HealthResponse(
         status="ok" if db == "ok" else "degraded",
         version=API_VERSION,
@@ -241,7 +243,11 @@ def list_documents(container: Container = Depends(get_container)) -> DocumentLis
     response_model=DocumentMeta,
     status_code=201,
     summary="Upload and ingest a document",
-    responses={400: {"model": ErrorResponse}, 413: {"model": ErrorResponse}},
+    responses={
+        400: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
+        415: {"model": ErrorResponse},
+    },
 )
 async def upload_document(
     file: UploadFile = File(..., description="PDF, DOCX, HTML, Markdown or text file"),
@@ -255,7 +261,7 @@ async def upload_document(
     suffix = "." + filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
     if suffix not in allowed:
         raise ApiError(
-            400,
+            415,
             f"Unsupported file type {suffix or '(no extension)'}. "
             f"Supported types: {', '.join(sorted(allowed))}.",
         )
@@ -350,15 +356,15 @@ def _chat(container: Container, payload: ChatRequest) -> ChatResponse:
 
     return ChatResponse(
         answer=result.answer,
-        citations=_citations(result.contexts),
-        conversation_id=conversation_id,
-        message_id=container.pipeline.last_message_id,
+        citations=_citations(result),
+        conversation_id=result.conversation_id or conversation_id,
+        message_id=result.message_id,
         grounded=result.grounded,
         refused=result.refused,
         degraded=result.degraded,
         latency_ms=result.latency_ms,
         usage=result.usage.to_dict(),
-        debug=_debug(container, result) if payload.include_debug else None,
+        debug=_debug(result) if payload.include_debug else None,
     )
 
 
@@ -374,20 +380,28 @@ async def chat(
     return await run_in_threadpool(_chat, container, payload)
 
 
-def _sse_stream(
-    container: Container, payload: ChatRequest, conversation_id: str
-) -> Iterator[str]:
-    """SSE frames for one turn, always terminated by ``data: [DONE]``."""
-    question = _question(container, payload)
-    events: Iterator[dict[str, Any]] | None = None
+async def _sse_stream(
+    container: Container, payload: ChatRequest, conversation_id: str, question: str
+) -> AsyncIterator[str]:
+    """SSE frames for one turn, always terminated by ``data: [DONE]``.
+
+    Every blocking step -- the store probes, the pipeline generator, the
+    persistence writes inside it -- is driven through the threadpool, so one
+    slow stream never stalls the event loop.
+    """
     try:
-        if _nothing_indexed(container, payload.document_ids):
-            message_id = _persist_no_documents(container, conversation_id, question)
+        if await run_in_threadpool(_nothing_indexed, container, payload.document_ids):
+            message_id = await run_in_threadpool(
+                _persist_no_documents, container, conversation_id, question
+            )
             yield _sse({"type": "token", "text": NO_DOCUMENTS_ANSWER})
             yield _sse(
                 {
                     "type": "done",
+                    "answer": NO_DOCUMENTS_ANSWER,
                     "grounded": False,
+                    "refused": True,
+                    "degraded": False,
                     "usage": {},
                     "message_id": message_id,
                     "conversation_id": conversation_id,
@@ -401,17 +415,17 @@ def _sse_stream(
                 top_k=payload.top_k,
                 conversation_id=conversation_id,
             )
-            for event in events:
-                yield _sse(event)
+            try:
+                async for event in iterate_in_threadpool(events):
+                    yield _sse(event)
+            finally:
+                events.close()
     except GeneratorExit:
         logger.info("client disconnected (conversation=%s)", conversation_id)
         raise
     except Exception:
         logger.exception("chat stream failed for conversation %s", conversation_id)
         yield _sse({"type": "error", "detail": STREAM_ERROR_DETAIL})
-    finally:
-        if events is not None:
-            events.close()
     yield "data: [DONE]\n\n"
 
 
@@ -419,19 +433,25 @@ def _sse_stream(
     "/chat/stream",
     summary="Ask a question and stream the answer as SSE",
     response_class=StreamingResponse,
-    responses={200: {"content": {"text/event-stream": {}}}, 404: {"model": ErrorResponse}},
+    responses={
+        200: {"content": {"text/event-stream": {}}},
+        400: {"model": ErrorResponse},
+        404: {"model": ErrorResponse},
+    },
 )
 async def chat_stream(
     payload: ChatRequest,
     container: Container = Depends(get_container),
 ) -> StreamingResponse:
-    # Resolve the conversation before the stream opens so a 404 is ordinary
-    # JSON rather than a broken event stream.
-    conversation_id = _resolve_conversation(
-        container, payload.conversation_id, _question(container, payload)
+    # Resolve the conversation before the stream opens so a 404 (and a blank
+    # question's 400) is ordinary JSON rather than a broken event stream. The
+    # resolution writes to SQLite, so it runs in the threadpool too.
+    question = _question(container, payload)
+    conversation_id = await run_in_threadpool(
+        _resolve_conversation, container, payload.conversation_id, question
     )
     return StreamingResponse(
-        _sse_stream(container, payload, conversation_id),
+        _sse_stream(container, payload, conversation_id, question),
         media_type="text/event-stream",
         headers=dict(SSE_HEADERS),
     )
@@ -488,7 +508,7 @@ def get_conversation(
     "/feedback",
     response_model=FeedbackResponse,
     summary="Record thumbs up/down on an answer",
-    responses={400: {"model": ErrorResponse}},
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
 )
 async def feedback(
     payload: FeedbackRequest,
@@ -501,6 +521,9 @@ async def feedback(
             payload.rating,
             payload.comment,
         )
+    except ValueError as exc:
+        # An unknown message id is a client error, not a server failure.
+        raise ApiError(404, "Message not found.") from exc
     except Exception as exc:
         logger.exception("could not record feedback for %s", payload.message_id)
         raise ApiError(400, "Feedback could not be recorded for that message.") from exc

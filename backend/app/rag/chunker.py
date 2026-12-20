@@ -9,7 +9,11 @@ Design constraints (frozen in ``docs/CONTRACTS.md``):
   neighbouring chunk;
 * a chunk with fewer than :data:`MIN_CHUNK_WORDS` words is merged into the
   previous chunk *of the same page* (or kept, if it is the first of its page),
-  because a 4-word tail retrieves badly and wastes a vector slot.
+  because a 4-word tail retrieves badly and wastes a vector slot. Merging adds
+  only the words the previous chunk does not already contain: the tail starts
+  with the ``overlap_words`` it shares with its predecessor, and repeating them
+  would inflate the token count, double the lexical weight of that region and
+  print the same prose twice in a snippet.
 """
 
 from __future__ import annotations
@@ -101,12 +105,18 @@ def _merge_short_chunks(chunks: list[Chunk]) -> list[Chunk]:
 
     Only ever merges within the list it is given, which is one page's worth of
     chunks - so a page boundary is never crossed.
+
+    Consecutive windows overlap, so a short tail repeats the words the previous
+    chunk already ends with. Only the part of the tail that is *new* is
+    appended; a tail that adds nothing is dropped instead of duplicating text.
     """
     merged: list[Chunk] = []
     for chunk in chunks:
         if merged and len(chunk.text.split()) < MIN_CHUNK_WORDS:
             previous = merged[-1]
-            previous.text = f"{previous.text} {chunk.text}".strip()
+            new_words = _new_words(previous.text.split(), chunk.text.split())
+            if new_words:
+                previous.text = " ".join([*previous.text.split(), *new_words])
             continue
         merged.append(
             Chunk(
@@ -117,3 +127,11 @@ def _merge_short_chunks(chunks: list[Chunk]) -> list[Chunk]:
             )
         )
     return merged
+
+
+def _new_words(previous: list[str], following: list[str]) -> list[str]:
+    """``following`` minus the prefix it repeats from the end of ``previous``."""
+    for shared in range(min(len(previous), len(following)), 0, -1):
+        if previous[-shared:] == following[:shared]:
+            return following[shared:]
+    return list(following)

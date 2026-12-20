@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 
 import pytest
-from app.rag.guardrails import REFUSAL, enforce, strip_invalid_citations
+from app.rag.guardrails import CITATION_RE, REFUSAL, enforce, strip_invalid_citations
 from app.rag.prompt import SYSTEM_PROMPT, build_messages, build_prompt, format_contexts
 from app.rag.types import RetrievedChunk
 
@@ -66,9 +66,14 @@ def _chunk(
 @pytest.fixture
 def contexts() -> list[RetrievedChunk]:
     return [
-        _chunk(1, "Every child at school knows that light travels with a velocity c = 300,000 km./sec."),
-        _chunk(2, "Events which are simultaneous with reference to the embankment are not "
-                  "simultaneous with respect to the train."),
+        _chunk(
+            1, "Every child at school knows that light travels with a velocity c = 300,000 km./sec."
+        ),
+        _chunk(
+            2,
+            "Events which are simultaneous with reference to the embankment are not "
+            "simultaneous with respect to the train.",
+        ),
     ]
 
 
@@ -105,6 +110,11 @@ def test_system_prompt_specifies_bracketed_citation_markers() -> None:
     assert any(re.search(p, lowered) for p in CITATION_INSTRUCTION_PATTERNS), (
         f"SYSTEM_PROMPT does not explain the [n] citation format:\n{SYSTEM_PROMPT}"
     )
+
+
+def test_system_prompt_shows_the_grouped_citation_form() -> None:
+    """The parser accepts ``[1, 2]``; the prompt must not forbid the form it parses."""
+    assert "[1, 2]" in SYSTEM_PROMPT or "[1,2]" in SYSTEM_PROMPT
 
 
 def test_system_prompt_keeps_answers_short() -> None:
@@ -223,6 +233,62 @@ def test_strip_invalid_citations_reports_what_it_removed() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# grouped citation markers: [1, 2] must be parsed, not bypassed
+# --------------------------------------------------------------------------- #
+def test_citation_regex_matches_single_and_grouped_markers() -> None:
+    text = "a [1] b [1, 2] c [1,2,3] d [-1]"
+    assert CITATION_RE.findall(text) == ["1", "1, 2", "1,2,3", "-1"]
+
+
+def test_strip_invalid_citations_keeps_a_grouped_marker_that_is_in_range() -> None:
+    answer = "Both effects are observed [1, 2]."
+    cleaned, notes = strip_invalid_citations(answer, 2)
+
+    assert cleaned == answer
+    assert notes == []
+
+
+def test_strip_invalid_citations_drops_only_the_bad_index_of_a_group() -> None:
+    cleaned, notes = strip_invalid_citations("Both effects are observed [1, 9].", 2)
+
+    assert "[1]" in cleaned
+    assert "9" not in cleaned
+    assert notes and any("9" in note for note in notes)
+
+
+def test_strip_invalid_citations_removes_a_group_whose_indices_are_all_bad() -> None:
+    cleaned, notes = strip_invalid_citations("Fabricated support [7, 8].", 2)
+
+    assert "[" not in cleaned
+    assert cleaned == "Fabricated support."
+    assert notes
+
+
+def test_strip_invalid_citations_handles_zero_and_negative_inside_a_group() -> None:
+    cleaned, _ = strip_invalid_citations("Odd markers [0] [-1] and [0, -1, 2].", 2)
+
+    assert "[0]" not in cleaned
+    assert "[-1]" not in cleaned
+    assert cleaned.endswith("[2].")
+
+
+def test_enforce_accepts_a_grouped_citation_within_range(contexts) -> None:
+    cleaned, grounded, notes = enforce("Light is fast [1, 2].", contexts)
+
+    assert cleaned == "Light is fast [1, 2]."
+    assert grounded is True
+    assert notes == []
+
+
+def test_enforce_keeps_the_valid_index_of_a_partly_fabricated_group(contexts) -> None:
+    cleaned, grounded, notes = enforce("Light is fast [1, 9].", contexts)
+
+    assert cleaned == "Light is fast [1]."
+    assert grounded is True
+    assert any("9" in note for note in notes)
+
+
+# --------------------------------------------------------------------------- #
 # enforce
 # --------------------------------------------------------------------------- #
 def test_enforce_returns_refusal_verbatim_for_a_refusal_answer(contexts) -> None:
@@ -262,6 +328,16 @@ def test_enforce_strips_fabricated_citation_from_answer(contexts) -> None:
 
     assert "[7]" not in cleaned
     assert "[1]" in cleaned
+
+
+def test_enforce_refuses_when_no_context_reaches_the_floor() -> None:
+    """``enforce`` is the last line of defence: a below-floor context is not answered from."""
+    weak = [_chunk(1, "Barely related text.", score=0.02)]
+    cleaned, grounded, notes = enforce("A confident guess [1].", weak, min_score=0.15)
+
+    assert cleaned == REFUSAL
+    assert grounded is False
+    assert any("min_score" in note for note in notes)
 
 
 def test_enforce_is_idempotent_on_a_clean_grounded_answer(contexts) -> None:

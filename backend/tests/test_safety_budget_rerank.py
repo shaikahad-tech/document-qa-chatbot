@@ -78,11 +78,12 @@ def test_rerank_promotes_the_passage_that_answers_the_question() -> None:
     assert on_topic.rerank_score > off_topic.rerank_score
 
 
-def test_rerank_keeps_the_original_retrieval_score_and_honours_top_n() -> None:
+def test_rerank_keeps_the_original_retrieval_score() -> None:
     contexts = [_context("alpha beta", 0.9), _context("gamma delta", 0.5)]
-    ordered = rerank("alpha", contexts, top_n=1)
+    ordered = rerank("alpha", contexts)
 
-    assert len(ordered) == 1
+    # every candidate comes back: truncation is the caller's job
+    assert len(ordered) == 2
     assert ordered[0].score == 0.9
 
 

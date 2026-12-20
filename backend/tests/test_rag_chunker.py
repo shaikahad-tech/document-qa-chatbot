@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 
+import pytest
 from app.rag.chunker import MIN_CHUNK_WORDS, chunk_pages, chunk_text, estimate_tokens
 from app.rag.types import Page
 
@@ -107,6 +108,58 @@ def test_short_tail_is_merged_into_previous_chunk() -> None:
 
     assert len(chunks) == 1
     assert len(chunks[0].text.split()) == 35
+
+
+def _seam_duplicates(chunks) -> list[list[str]]:
+    """Chunks that repeat a word they already contain (a doubled overlap)."""
+    return [
+        chunk.text.split()
+        for chunk in chunks
+        if len(chunk.text.split()) != len(set(chunk.text.split()))
+    ]
+
+
+def test_merged_windows_never_repeat_a_word_run_across_the_seam() -> None:
+    """At ``overlap=30, size=40`` no chunk may repeat words at a seam.
+
+    Consecutive windows overlap by 30 words, so a merged tail that is
+    concatenated verbatim would print the same run twice in one chunk.
+    """
+    for total in (41, 45, 50, 61, 75, 90, 120):
+        chunks = chunk_pages([_page(total, 1)], size_words=40, overlap_words=30)
+        assert chunks
+        assert not _seam_duplicates(chunks), f"repeated words at total={total}"
+        # words stay in document order and the whole page is still covered
+        for chunk in chunks:
+            assert chunk.text.split() == sorted(chunk.text.split())
+        assert chunks[-1].text.split()[-1] == f"w{total - 1:03d}"
+
+
+@pytest.mark.parametrize(
+    ("size", "overlap"),
+    [(40, 8), (20, 0), (30, 10), (220, 40), (40, 30)],
+)
+def test_chunk_pages_never_produce_duplicated_words(size: int, overlap: int) -> None:
+    """Whatever the window geometry, a chunk never repeats text."""
+    for total in (17, 19, 20, 21, 35, 49, 100, 221):
+        chunks = chunk_pages([_page(total, 1)], size_words=size, overlap_words=overlap)
+        assert not _seam_duplicates(chunks), (
+            f"duplicate words at size={size} overlap={overlap} total={total}: "
+            f"{[chunk.text.split() for chunk in chunks]}"
+        )
+
+
+def test_short_tail_merges_only_the_words_it_adds() -> None:
+    """A merged tail repeats ``overlap`` words: only its new suffix may be appended."""
+    # 49 words, 40-word windows, overlap 8 -> step 32, so the tail is 17 words:
+    # 8 already present in the previous chunk and 9 genuinely new ones.
+    pages = [_page(49, 1)]
+    chunks = chunk_pages(pages, size_words=40, overlap_words=8)
+
+    assert len(chunks) == 1
+    words = chunks[0].text.split()
+    assert len(words) == 49
+    assert words == _words(49)
 
 
 def test_short_first_chunk_of_page_is_kept() -> None:

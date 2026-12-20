@@ -42,9 +42,13 @@ class RetrievedChunk:
     ordinal: int = 0
     page: int | None = None
     heading: str | None = None
+    #: Dense cosine similarity. This is the value ``MIN_SCORE`` filters on.
     score: float = 0.0
     dense_score: float = 0.0
     lexical_score: float = 0.0
+    #: Dense/lexical blend used for *ordering* only; never compared to a floor.
+    rank_score: float = 0.0
+    #: Second-stage rerank score (see rag/rerank.py).
     rerank_score: float = 0.0
 
 
@@ -78,7 +82,12 @@ class GeneratedAnswer:
 
 @dataclass
 class AnswerResult:
-    """What the pipeline hands back to the API layer."""
+    """What the pipeline hands back to the API layer.
+
+    Everything request-scoped lives here -- including the ids the API must
+    return and the retrieval diagnostics -- because the pipeline itself is
+    shared by every threadpool thread and must stay stateless.
+    """
 
     answer: str
     contexts: list[RetrievedChunk] = field(default_factory=list)
@@ -88,3 +97,6 @@ class AnswerResult:
     latency_ms: int = 0
     refused: bool = False
     notes: list[str] = field(default_factory=list)
+    message_id: str = ""
+    conversation_id: str = ""
+    retrieval_debug: dict[str, Any] = field(default_factory=dict)

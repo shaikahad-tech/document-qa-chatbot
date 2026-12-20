@@ -7,6 +7,8 @@ part of the contract; only the retriever and generator are faked.
 from __future__ import annotations
 
 import json
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -19,7 +21,7 @@ from app.rag.guardrails import REFUSAL, enforce, strip_invalid_citations
 from app.rag.pipeline import RAGPipeline
 from app.rag.prompt import SYSTEM_PROMPT, build_prompt, format_contexts
 from app.rag.store import VectorStore
-from app.rag.types import GeneratedAnswer, RetrievedChunk, Usage
+from app.rag.types import AnswerResult, GeneratedAnswer, RetrievedChunk, Usage
 
 QUESTION = "What does special relativity say about the speed of light?"
 
@@ -75,9 +77,6 @@ class FakeRetriever:
         self.questions.append(question)
         return list(self.contexts)
 
-    def last_debug(self) -> dict:
-        return {"strategy": "hybrid", "embedder": "fake", "candidates": len(self.contexts)}
-
 
 class FakeGenerator:
     """Deterministic generator; optionally reports zero usage or degradation."""
@@ -97,7 +96,6 @@ class FakeGenerator:
         self.degraded = degraded
         self.report_usage = report_usage
         self.explode = explode
-        self.last_usage = Usage()
 
     def _usage(self, completion: str) -> Usage:
         if not self.report_usage:
@@ -125,7 +123,6 @@ class FakeGenerator:
         words = self.text.split(" ")
         for index, word in enumerate(words):
             yield word if index == 0 else f" {word}"
-        self.last_usage = self._usage(self.text)
 
 
 def _pipeline(
@@ -174,16 +171,16 @@ def test_answer_persists_both_turns(tmp_path: Path) -> None:
 
     result = pipeline.answer(QUESTION)
 
-    assert pipeline.last_message_id
-    assert pipeline.last_conversation_id
-    conversation = store.get_conversation(pipeline.last_conversation_id)
+    assert result.message_id
+    assert result.conversation_id
+    conversation = store.get_conversation(result.conversation_id)
     assert conversation is not None
     roles = [message["role"] for message in conversation["messages"]]
     assert roles == ["user", "assistant"]
     assert conversation["messages"][0]["content"] == QUESTION
     assert conversation["messages"][1]["content"] == "Answer with citation [1]."
     assert conversation["messages"][1]["citations"][0]["index"] == 1
-    assert conversation["messages"][1]["id"] == pipeline.last_message_id
+    assert conversation["messages"][1]["id"] == result.message_id
     assert result.answer == "Answer with citation [1]."
 
 
@@ -215,7 +212,7 @@ def test_answer_persist_false_writes_nothing(tmp_path: Path) -> None:
 
     assert result.answer == "ok [1]."
     assert store.list_conversations() == []
-    assert pipeline.last_message_id == ""
+    assert result.message_id == ""
 
 
 def test_answer_refuses_when_nothing_is_retrieved(tmp_path: Path) -> None:
@@ -229,7 +226,7 @@ def test_answer_refuses_when_nothing_is_retrieved(tmp_path: Path) -> None:
     assert result.contexts == []
     assert any("no context retrieved" in note for note in result.notes)
     # the refusal is still persisted, so the conversation shows what happened
-    conversation = store.get_conversation(pipeline.last_conversation_id)
+    conversation = store.get_conversation(result.conversation_id)
     assert conversation["messages"][1]["content"] == REFUSAL
 
 
@@ -374,12 +371,18 @@ def test_stream_done_event_contract(tmp_path: Path) -> None:
 
     assert set(done) == {
         "type",
+        "answer",
         "grounded",
+        "refused",
+        "degraded",
         "usage",
         "message_id",
         "conversation_id",
         "latency_ms",
     }
+    assert done["answer"] == "The speed of light is constant [1]."
+    assert done["refused"] is False
+    assert done["degraded"] is False
     assert done["grounded"] is True
     assert isinstance(done["latency_ms"], int)
     assert done["message_id"]
@@ -618,6 +621,140 @@ def test_gemini_generator_streams_sse_and_degrades_on_failure(
     streamed = "".join(bad.stream("speed of light", [_context()]))
     assert bad.degraded is True
     assert "[1]" in streamed  # extractive fallback took over
+
+
+# --------------------------------------------------------------------------- #
+# regressions: request-scoped state, stream reconciliation, persistence errors
+# --------------------------------------------------------------------------- #
+def test_pipeline_keeps_no_request_scoped_state(tmp_path: Path) -> None:
+    """The pipeline is shared by every threadpool thread, so it holds no ids."""
+    pipeline, _store, _ = _pipeline(tmp_path, FakeGenerator("ok [1]."), [_context()])
+
+    assert not hasattr(pipeline, "last_message_id")
+    assert not hasattr(pipeline, "last_conversation_id")
+
+
+def test_concurrent_answers_keep_their_own_ids_and_debug(tmp_path: Path) -> None:
+    """Two overlapping calls must not swap message ids or retrieval debug."""
+    per_question = {
+        "alpha": [_context(0.9, 0), _context(0.8, 1)],
+        "beta": [_context(0.9, 0), _context(0.8, 1), _context(0.7, 2)],
+    }
+
+    class PerQuestionRetriever:
+        def __init__(self) -> None:
+            self.questions: list[str] = []
+
+        def retrieve(
+            self,
+            question: str,
+            top_k: int | None = None,
+            document_ids: list[str] | None = None,
+        ) -> list[RetrievedChunk]:
+            self.questions.append(question)
+            return list(per_question[question])
+
+    class SlowGenerator(FakeGenerator):
+        def generate(self, question: str, contexts: list[RetrievedChunk]) -> GeneratedAnswer:
+            # Widen the window in which the old shared attributes were read.
+            time.sleep(0.05)
+            return super().generate(question, contexts)
+
+    settings = _settings(tmp_path)
+    store = VectorStore(settings.db_path)
+    store.init_schema()
+    pipeline = RAGPipeline(
+        retriever=PerQuestionRetriever(),
+        generator=SlowGenerator("answer [1]."),
+        store=store,
+        settings=settings,
+    )
+
+    results: dict[str, AnswerResult] = {}
+    barrier = threading.Barrier(2)
+
+    def ask(question: str) -> None:
+        barrier.wait()
+        results[question] = pipeline.answer(question)
+
+    threads = [threading.Thread(target=ask, args=(question,)) for question in per_question]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert set(results) == set(per_question)
+    assert results["alpha"].message_id != results["beta"].message_id
+    assert results["alpha"].retrieval_debug["candidates"] == 2
+    assert results["beta"].retrieval_debug["candidates"] == 3
+    assert results["alpha"].retrieval_debug["scores"] == [0.9, 0.8]
+    assert results["beta"].retrieval_debug["scores"] == [0.9, 0.8, 0.7]
+
+    for question, result in results.items():
+        conversation = store.get_conversation(result.conversation_id)
+        assert conversation["messages"][0]["content"] == question
+        assert conversation["messages"][1]["id"] == result.message_id
+
+
+def test_stream_does_not_append_the_refusal_to_streamed_text(tmp_path: Path) -> None:
+    """The guardrail verdict wins: tokens stay raw, ``done.answer`` is final."""
+    pipeline, store, _ = _pipeline(tmp_path, FakeGenerator("[9]"), [_context()])
+
+    events = _collect(pipeline)
+    streamed = "".join(event["text"] for event in events if event["type"] == "token")
+    done = events[-1]
+
+    assert streamed == "[9]"
+    assert REFUSAL not in streamed
+    assert done["answer"] == REFUSAL
+    assert done["refused"] is True
+    assert done["grounded"] is False
+    # what was stored is the guardrailed answer, not the streamed text
+    conversation = store.get_conversation(done["conversation_id"])
+    assert conversation["messages"][1]["content"] == REFUSAL
+
+
+def test_stream_reports_ids_and_usage_without_shared_state(tmp_path: Path) -> None:
+    """Streaming usage is derived from this call, never read off the generator."""
+    pipeline, store, _ = _pipeline(tmp_path, FakeGenerator("ok [1]."), [_context()])
+
+    events = _collect(pipeline)
+    done = events[-1]
+
+    assert done["usage"]["total_tokens"] > 0
+    assert store.get_conversation(done["conversation_id"])["messages"][1]["id"] == done["message_id"]
+
+
+def test_persist_failure_propagates_instead_of_reporting_success(tmp_path: Path) -> None:
+    """A turn that was not written must not be answered with a 200."""
+    pipeline, store, _ = _pipeline(tmp_path, FakeGenerator("ok [1]."), [_context()])
+
+    def boom(*args: object, **kwargs: object) -> str:
+        raise RuntimeError("disk full")
+
+    store.add_message = boom  # type: ignore[method-assign]
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        pipeline.answer(QUESTION)
+
+
+def test_generator_failure_uses_the_injected_fallback(tmp_path: Path) -> None:
+    """The fallback comes from the composition root, not from ad hoc construction."""
+    settings = _settings(tmp_path)
+    store = VectorStore(settings.db_path)
+    store.init_schema()
+    pipeline = RAGPipeline(
+        retriever=FakeRetriever([_context()]),
+        generator=FakeGenerator("unused", explode=True),
+        store=store,
+        settings=settings,
+        fallback=FakeGenerator("fallback [1]."),
+    )
+
+    result = pipeline.answer(QUESTION, persist=False)
+
+    assert result.answer == "fallback [1]."
+    assert result.degraded is True
 
 
 # --------------------------------------------------------------------------- #

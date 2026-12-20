@@ -63,10 +63,11 @@ class RetrievalDebug(BaseModel):
     min_score: float = 0.0
     scores: list[float] = Field(default_factory=list)
     latency_ms: int = 0
+    notes: list[str] = Field(default_factory=list)
 
 
 class ChatRequest(BaseModel):
-    question: str = Field(..., min_length=1, max_length=4000)
+    question: str = Field(..., max_length=4000)
     document_ids: list[str] | None = Field(
         default=None, description="Restrict retrieval to these documents. None = all."
     )
@@ -77,10 +78,8 @@ class ChatRequest(BaseModel):
     @field_validator("question")
     @classmethod
     def _strip(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("question must not be blank")
-        return cleaned
+        """Normalise whitespace; a blank question is a 400 from the route."""
+        return value.strip()
 
 
 class ChatResponse(BaseModel):
