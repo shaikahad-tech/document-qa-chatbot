@@ -988,14 +988,19 @@ async function loadSample() {
  * @param {Array<{index:number}>} citations
  * @returns {DocumentFragment}
  */
-function buildAnswerBody(text, citations) {
-  const frag = document.createDocumentFragment();
+function indexCitations(citations) {
   const byIndex = new Map();
   for (const citation of citations || []) {
     if (citation && Number.isFinite(Number(citation.index))) {
       byIndex.set(Number(citation.index), citation);
     }
   }
+  return byIndex;
+}
+
+function buildAnswerBody(text, citations) {
+  const frag = document.createDocumentFragment();
+  const byIndex = indexCitations(citations);
 
   const paragraphs = String(text ?? "").split(/\n{2,}/);
   for (const raw of paragraphs) {
@@ -1015,25 +1020,27 @@ function buildAnswerBody(text, citations) {
  * @param {HTMLElement} parent
  * @param {string} line
  * @param {Map<number, object>} byIndex
+ * @param {Node|null} [before] insert before this node (keeps the caret last)
  */
-function appendInline(parent, line, byIndex) {
+function appendInline(parent, line, byIndex, before = null) {
   // The backend deliberately keeps grouped markers ("[1, 2]"), so each index in
   // a group becomes its own chip; a single-index pattern left them as dead text.
   const pattern = /\[\s*(-?\d+(?:\s*,\s*-?\d+)*)\s*\]/g;
+  const add = (node) => (before ? parent.insertBefore(node, before) : parent.appendChild(node));
   let cursor = 0;
   let match;
   while ((match = pattern.exec(line)) !== null) {
     if (match.index > cursor) {
-      parent.appendChild(document.createTextNode(line.slice(cursor, match.index)));
+      add(document.createTextNode(line.slice(cursor, match.index)));
     }
     for (const part of match[1].split(",")) {
       const index = Number(part.trim());
-      parent.appendChild(buildCitationChip(index, byIndex.get(index)));
+      add(buildCitationChip(index, byIndex.get(index)));
     }
     cursor = match.index + match[0].length;
   }
   if (cursor < line.length) {
-    parent.appendChild(document.createTextNode(line.slice(cursor)));
+    add(document.createTextNode(line.slice(cursor)));
   }
 }
 
@@ -1047,11 +1054,19 @@ function buildCitationChip(index, citation) {
   const chip = el("button", "cite", String(index));
   chip.type = "button";
   chip.dataset.citeIndex = String(index);
-  const label = citation
-    ? `Source ${index}: ${citation.document_title || "document"}${
-        citation.page ? `, page ${citation.page}` : ""
-      }`
-    : `Source ${index}`;
+  if (!citation) {
+    // The answer cites an index the retrieval step never returned. Say so on the
+    // chip itself: clicking it cannot reveal anything, so silence reads as broken.
+    chip.classList.add("cite--orphan");
+    chip.dataset.citeOrphan = "1";
+    const orphan = `Source ${index} was not retrieved for this answer`;
+    chip.setAttribute("aria-label", `${orphan}. No source to show.`);
+    chip.title = orphan; // a property, not markup — no escaping needed
+    return chip;
+  }
+  const label = `Source ${index}: ${citation.document_title || "document"}${
+    citation.page ? `, page ${citation.page}` : ""
+  }`;
   chip.setAttribute("aria-label", `${label}. Jump to source.`);
   chip.title = label; // a property, not markup — no escaping needed
   return chip;
@@ -1155,11 +1170,15 @@ function buildSourceCard(citation, idPrefix) {
  * @param {number} index
  */
 function revealSource(messageRoot, index) {
+  const card = messageRoot.querySelector(`.source-card[data-cite-index="${index}"]`);
+  if (!card) {
+    // Nothing to reveal: do not open an empty panel, tell the reader instead.
+    toast(`Source ${index} was not retrieved for this answer.`, "warn", 3200);
+    return;
+  }
+
   const panel = messageRoot.querySelector(".sources");
   if (panel) panel.open = true;
-
-  const card = messageRoot.querySelector(`.source-card[data-cite-index="${index}"]`);
-  if (!card) return;
 
   card.scrollIntoView({ behavior: REDUCED_MOTION ? "auto" : "smooth", block: "center" });
   card.classList.add("is-target");
@@ -1193,34 +1212,115 @@ function createAssistantShell() {
 
   let text = "";
   let citations = [];
+  let byIndex = new Map();
   let thinking = true;
   let streaming = true;
   let rafId = 0;
   let messageId = null;
-  let finished = false;
 
-  function caret() {
+  // Incremental painting state. A streaming answer used to be re-rendered from
+  // scratch on every frame (replaceChildren of the whole subtree), which made
+  // `#messages` — role="log" aria-live="polite" — announce the entire answer
+  // again for each token. Text is now appended to the paragraph being written
+  // and the subtree is rebuilt only when the answer is replaced outright.
+  let painted = 0; // characters of `text` already in the DOM
+  let openP = null; // paragraph the stream is currently writing into
+  let pendingBreak = false; // a blank line was consumed; next text is a new <p>
+  let caretNode = null; // the blinking caret, always the last child of openP
+  let fullPaint = true; // the body must be rebuilt from scratch
+  let thinkingPainted = false;
+
+  function caretEl() {
     const node = el("span", "caret");
     node.setAttribute("aria-hidden", "true");
     return node;
   }
 
+  function startParagraph() {
+    openP = document.createElement("p");
+    body.appendChild(openP);
+    pendingBreak = false;
+  }
+
+  /** Insert a node into the open paragraph, before the caret when it is there. */
+  function place(node) {
+    if (caretNode && caretNode.parentNode === openP) openP.insertBefore(node, caretNode);
+    else openP.appendChild(node);
+  }
+
+  /** Append a chunk of raw answer text, honouring newlines and blank lines. */
+  function commit(chunk) {
+    const lines = chunk.split("\n");
+    lines.forEach((line, i) => {
+      if (i > 0) {
+        if (line === "") {
+          pendingBreak = true;
+          return;
+        }
+        if (pendingBreak) startParagraph();
+        else if (openP) place(document.createElement("br"));
+        pendingBreak = false;
+      }
+      if (!line) return;
+      if (!openP) startParagraph();
+      appendInline(openP, line, byIndex, caretNode && caretNode.parentNode === openP ? caretNode : null);
+    });
+  }
+
+  /**
+   * How much of `text` is safe to commit: never split a "[1, 2]" marker or a
+   * "\n\n" paragraph break across two frames.
+   * @param {string} value
+   * @returns {number}
+   */
+  function safeBoundary(value) {
+    let end = value.length;
+    const open = value.lastIndexOf("[");
+    if (open !== -1 && value.indexOf("]", open) === -1) end = open;
+    while (end > 0 && value[end - 1] === "\n") end -= 1;
+    return end;
+  }
+
+  function ensureCaret() {
+    if (!streaming) return;
+    if (!openP) startParagraph();
+    if (!caretNode) caretNode = caretEl();
+    if (caretNode.parentNode !== openP) openP.appendChild(caretNode);
+  }
+
   function paint() {
     rafId = 0;
     if (thinking) {
-      const dots = el("span", "thinking");
-      dots.appendChild(el("span"));
-      dots.appendChild(el("span"));
-      dots.appendChild(el("span"));
-      const label = el("span", "sr-only", "Searching the documents…");
-      body.replaceChildren(dots, label);
+      if (!thinkingPainted) {
+        const dots = el("span", "thinking");
+        dots.appendChild(el("span"));
+        dots.appendChild(el("span"));
+        dots.appendChild(el("span"));
+        const label = el("span", "sr-only", "Searching the documents…");
+        body.replaceChildren(dots, label);
+        thinkingPainted = true;
+      }
       return;
     }
-    body.replaceChildren(buildAnswerBody(text, citations));
-    if (streaming) {
-      const host = body.lastElementChild || body;
-      host.appendChild(caret());
+    if (fullPaint) {
+      // While streaming, render only up to the safe boundary: a full paint that
+      // lands mid-marker ("[1, 2" ) would freeze a literal marker into a text node
+      // that later appends can never turn back into chips.
+      const head = streaming ? text.slice(0, safeBoundary(text)) : text;
+      body.replaceChildren(buildAnswerBody(head, citations));
+      painted = head.length;
+      openP = body.lastElementChild;
+      pendingBreak = false;
+      caretNode = null;
+      fullPaint = false;
+    } else {
+      const limit = safeBoundary(text);
+      if (limit > painted) {
+        commit(text.slice(painted, limit));
+        painted = limit;
+      }
     }
+    ensureCaret();
     if (state.pinned) scrollToBottom();
   }
 
@@ -1300,6 +1400,10 @@ function createAssistantShell() {
 
     setCitations(list) {
       citations = Array.isArray(list) ? list : [];
+      byIndex = indexCitations(citations);
+      // Chips already on screen pick up the real titles from the new frame.
+      fullPaint = true;
+      schedule();
     },
 
     appendToken(chunk) {
@@ -1313,6 +1417,7 @@ function createAssistantShell() {
     setAnswer(value) {
       thinking = false;
       text = String(value ?? "");
+      fullPaint = true; // the text was replaced, not appended
       schedule();
     },
 
@@ -1321,11 +1426,11 @@ function createAssistantShell() {
      * @param {object} payload done-event or ChatResponse
      */
     finish(payload = {}) {
-      finished = true;
       thinking = false;
       streaming = false;
       if (rafId) cancelAnimationFrame(rafId);
       rafId = 0;
+      fullPaint = true; // one clean render of the final answer
       paint();
       body.setAttribute("aria-busy", "false");
 
@@ -1371,7 +1476,6 @@ function createAssistantShell() {
      * @param {() => void} [onRetry]
      */
     fail(message, onRetry) {
-      finished = true;
       thinking = false;
       streaming = false;
       if (rafId) cancelAnimationFrame(rafId);
@@ -1400,7 +1504,6 @@ function createAssistantShell() {
 
     /** Stop the message quietly (a new question superseded it). */
     cancel() {
-      finished = true;
       thinking = false;
       streaming = false;
       if (rafId) cancelAnimationFrame(rafId);
@@ -1410,13 +1513,10 @@ function createAssistantShell() {
         root.remove();
         return;
       }
+      fullPaint = true; // commit the last partial line before freezing the message
       paint();
       const meta = renderActions();
       meta.textContent = "stopped";
-    },
-
-    get isFinished() {
-      return finished;
     },
   };
 
@@ -1596,6 +1696,7 @@ async function runAnswer(question) {
   state.streaming = true;
   updateSendState();
   setComposerBusy(true);
+  setLiveRegion(true);
 
   const payload = { question, conversation_id: state.conversationId };
   let citations = [];
@@ -1630,22 +1731,23 @@ async function runAnswer(question) {
     request.finish();
   }
 
-  // Superseded by a newer question: leave whatever was rendered.
+  // Superseded by a newer question (or stopped with Esc): leave whatever was
+  // rendered, but still run the turn epilogue — the server may already have
+  // stored this turn, so "Recent chats" must not stay stale.
   if (request.cancelled) {
     shell.cancel();
-    if (state.activeRequest === request) {
-      state.activeRequest = null;
-      state.streaming = false;
-      updateSendState();
-      setComposerBusy(false);
-    }
+    if (state.activeRequest === request) finishTurn();
     return;
   }
 
   // Text already reached the screen: the server persisted this turn, so
   // re-POSTing the same question would store a duplicate. Finish from what
   // arrived instead, and offer an explicit retry.
-  if (sawToken) {
+  // The `done` frame is authoritative: a backend (or proxy) that streams no
+  // tokens still answered, so finishing from it beats re-POSTing /api/chat and
+  // creating a second conversation.
+  const doneHasAnswer = Boolean(donePayload && typeof donePayload.answer === "string");
+  if (sawToken || doneHasAnswer) {
     finishStreamed(shell, donePayload, citations, streamError, question);
     finishTurn();
     return;
@@ -1740,7 +1842,20 @@ function finishTurn() {
   state.streaming = false;
   updateSendState();
   setComposerBusy(false);
+  setLiveRegion(false);
   refreshConversations(); // the new turn (and its title) belongs in the sidebar
+}
+
+/**
+ * Silence the log region while tokens arrive.
+ *
+ * `#messages` is role="log" aria-live="polite", so every appended token was
+ * announced as a new addition. The stream is silent instead and the finished
+ * answer is announced once, when the region is switched back on.
+ * @param {boolean} busy
+ */
+function setLiveRegion(busy) {
+  dom.messages.setAttribute("aria-live", busy ? "off" : "polite");
 }
 
 /**
@@ -1750,7 +1865,11 @@ function finishTurn() {
 function sendQuestion(rawText) {
   const question = String(rawText ?? dom.input.value).trim();
   if (!question) return;
-  if (state.streaming) return;
+  if (state.streaming) {
+    // Enter used to do nothing at all here; say why instead of swallowing it.
+    toast("Still answering — press Esc to stop first.", "info", 2800);
+    return;
+  }
 
   if (question.length > MAX_QUESTION_CHARS) {
     toast(`Questions are limited to ${MAX_QUESTION_CHARS} characters.`, "warn");
@@ -1840,18 +1959,57 @@ function initComposer() {
    13. Sidebar drawer (small screens)
    ========================================================================== */
 
+/** True when the sidebar is an overlay drawer rather than a permanent column. */
+function drawerIsModal() {
+  return window.matchMedia("(max-width: 900px)").matches;
+}
+
+/**
+ * Keep the drawer's exposure in sync with its state.
+ *
+ * Closed at <=900px the sidebar is only translated off-screen, so without this
+ * its twelve controls stayed in the tab order and the accessibility tree; open
+ * it is a modal dialog and the page behind it must not be reachable.
+ */
+function syncDrawerA11y() {
+  const modal = drawerIsModal();
+  const open = dom.app.classList.contains("drawer-open");
+  dom.sidebar.inert = modal && !open;
+  dom.main.inert = modal && open;
+  if (modal && open) {
+    dom.sidebar.setAttribute("role", "dialog");
+    dom.sidebar.setAttribute("aria-modal", "true");
+  } else {
+    dom.sidebar.removeAttribute("role");
+    dom.sidebar.removeAttribute("aria-modal");
+  }
+}
+
+/** Focusable, visible descendants of the open drawer. */
+function drawerFocusables() {
+  const selector =
+    'button:not([disabled]), a[href], input:not([disabled]):not([type="hidden"]), select, textarea, [tabindex]:not([tabindex="-1"])';
+  return Array.from(dom.sidebar.querySelectorAll(selector)).filter(
+    (node) => node.getClientRects().length > 0,
+  );
+}
+
 function openDrawer() {
   dom.app.classList.add("drawer-open");
   dom.backdrop.hidden = false;
   dom.menuBtn.setAttribute("aria-expanded", "true");
+  syncDrawerA11y();
   dom.sidebarClose.focus({ preventScroll: true });
 }
 
 function closeDrawer() {
   if (!dom.app.classList.contains("drawer-open")) return;
+  const hadFocusInside = dom.sidebar.contains(document.activeElement);
   dom.app.classList.remove("drawer-open");
   dom.backdrop.hidden = true;
   dom.menuBtn.setAttribute("aria-expanded", "false");
+  syncDrawerA11y();
+  if (hadFocusInside) dom.menuBtn.focus({ preventScroll: true });
 }
 
 function initDrawer() {
@@ -1867,6 +2025,39 @@ function initDrawer() {
     closeDrawer();
     dom.menuBtn.focus({ preventScroll: true });
   });
+
+  // The open drawer is modal: Tab cycles inside it instead of escaping into the
+  // obscured page behind the backdrop.
+  dom.sidebar.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab") return;
+    if (!drawerIsModal() || !dom.app.classList.contains("drawer-open")) return;
+    const items = drawerFocusables();
+    if (!items.length) return;
+    const first = items[0];
+    const last = items[items.length - 1];
+    const active = document.activeElement;
+    const outside = !dom.sidebar.contains(active);
+    if (event.shiftKey && (outside || active === first)) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (outside || active === last)) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+
+  const breakpoint = window.matchMedia("(max-width: 900px)");
+  breakpoint.addEventListener("change", () => {
+    if (!drawerIsModal()) {
+      // Back to the permanent column: drop the drawer without moving focus.
+      dom.app.classList.remove("drawer-open");
+      dom.backdrop.hidden = true;
+      dom.menuBtn.setAttribute("aria-expanded", "false");
+    }
+    syncDrawerA11y();
+  });
+
+  syncDrawerA11y();
 
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") {
@@ -1889,6 +2080,8 @@ function initDrawer() {
 
 function cacheDom() {
   dom.app = $("app");
+  dom.sidebar = $("sidebar");
+  dom.main = $("main");
   dom.sidebarClose = $("sidebar-close");
   dom.backdrop = $("backdrop");
   dom.menuBtn = $("menu-btn");

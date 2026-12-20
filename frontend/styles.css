@@ -14,7 +14,7 @@
   --border-strong: #303a4b;
   --text: #e9edf5;
   --text-dim: #a4aebf;
-  --text-faint: #79839a;
+  --text-faint: #8b95aa;
 
   --accent: #7c93ff;
   --accent-strong: #9daeff;
@@ -59,7 +59,7 @@
   --border-strong: #ccd3e2;
   --text: #14181f;
   --text-dim: #4e5768;
-  --text-faint: #7b8496;
+  --text-faint: #626b7e;
 
   --accent: #4a5cf0;
   --accent-strong: #3b4be0;
@@ -504,7 +504,6 @@ textarea { resize: none; }
   backdrop-filter: blur(8px);
 }
 
-.menu-btn { display: none; }
 .icon-btn.menu-btn { display: none; }
 
 .topbar-title { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
@@ -664,6 +663,12 @@ textarea { resize: none; }
   line-height: 1;
   transition: background var(--dur) var(--ease), color var(--dur) var(--ease),
     transform var(--dur) var(--ease);
+}
+.cite--orphan {
+  border-style: dashed;
+  border-color: color-mix(in srgb, var(--text-faint) 60%, transparent);
+  background: transparent;
+  color: var(--text-faint);
 }
 .cite:hover,
 .cite:focus-visible {
@@ -1068,9 +1073,7 @@ textarea { resize: none; }
   }
   .app.drawer-open .sidebar { transform: translateX(0); }
 
-  .sidebar-close { display: grid; }
   .icon-btn.sidebar-close { display: grid; }
-  .menu-btn { display: grid; }
   .icon-btn.menu-btn { display: grid; }
   .topbar { padding: 10px 14px; }
   .messages { padding: 18px 14px 8px; }
