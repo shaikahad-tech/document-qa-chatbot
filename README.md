@@ -176,4 +176,4 @@ docs/              contracts, architecture, API reference
 ## Licence
 
 MIT. The bundled *Relativity* text is public domain (Project Gutenberg #30155); see
-[`data/samples/SOURCES.md`](data/samples/SOURCES.md).
+[`data/SOURCES.md`](data/SOURCES.md).
