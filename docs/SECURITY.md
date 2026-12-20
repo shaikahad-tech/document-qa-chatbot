@@ -59,3 +59,61 @@ python -m pytest backend/tests/test_security.py -v
 
 `backend/tests/test_security.py` pins each fix above; every test was checked against the
 unpatched code, where it fails.
+
+---
+
+# Second-round findings (all ten audits)
+
+A second pass ran ten independent auditors over the same tree: loading/chunking, store
+and concurrency, retrieval/budget, generation/guardrails, API/pipeline, frontend, test
+quality (by hand-mutation), security, docs/packaging, and a fuzz/soak suite. Fixed since:
+
+| finding | fix |
+|---|---|
+| DOCX tables dropped entirely; PDF pages renumbered after a blank page; HTML dropped text outside nine tags; markdown swallowed the paragraph after a heading | loaders rewritten for each case; a table-only DOCX now indexes |
+| 600 KB of unspaced text became one 600 KB chunk | every window capped at 6,000 characters |
+| `document_ids: []` meant *the whole corpus* | an explicit empty scope now means "nothing" |
+| a provider error switched the embedder's vector space, silently returning nothing forever | the cross-space fallback is gone |
+| lexical scores saturated at 1.0, so term frequency never discriminated | normalised against the best match per query |
+| ten concurrent cold queries rebuilt the corpus index ten times (867 ms) | build is serialised and re-checked inside the lock |
+| one corrupt vector blob disabled retrieval for the entire corpus | malformed blobs are skipped and logged |
+| `/api/chat/stream` on an empty corpus emitted no `citations` frame | frame order now holds on every path |
+| a failed persist on that path returned 500 instead of 503 | wrapped like every other write |
+| every 500 dropped the keep-alive socket without `Connection: close` | the middleware no longer re-raises after the response started |
+| a 9.9 MB nested-HTML upload cost 534 MB RSS and 19 s | markup is rejected above 200,000 tags before parsing |
+| a lone surrogate in `document_ids` crashed the cache key (503) | encoded with `surrogatepass` |
+| a stalled client held a worker indefinitely (slowloris) | 60 s body-read timeout → 408 |
+| `rm db.sqlite3` while running was invisible to health | health pings the store and checks the file exists → 503 |
+| SIGTERM with one stalled upload never exited | `timeout_graceful_shutdown=10` |
+| unguarded `sessionStorage` read left the composer permanently busy | guarded; the only unguarded storage access in the client |
+| grouped `[1, 2]` markers rendered as dead text, not chips | the client parses groups |
+| a refusal displayed "Sources 5" for passages it said it could not find | sources are hidden on a refusal |
+| vulnerable `pypdf`, `python-multipart`, starlette | upgraded to 6.19.0 / 0.0.31 / 0.49.3 |
+
+## Test quality, measured rather than assumed
+
+55 hand-mutations were applied to the code one at a time. 45 were caught; 10 survived, and
+every survivor was a real blind spot rather than an equivalent mutant. The most valuable:
+deleting the lexical weight from the retrieval *ordering* left the suite green — the same
+regression that measurably cost hit-rate@5 1.000 → 0.692 when it happened for real.
+`backend/tests/test_audit_regressions.py` now covers those gaps; each test was checked
+against the unpatched code.
+
+## Still open, and why
+
+- **The offline extractive engine cannot reliably refuse a semantically off-topic
+  question.** "What is the meaning of life?" gets a real quote from the book. Measured:
+  answerable questions score 0.26–0.59 cosine and unanswerable 0.11–0.39 — the ranges
+  overlap, so no threshold separates them. Three heuristics were tried and reverted
+  because each broke a corpus. The LLM path does refuse correctly; this is the floor of
+  lexical extraction, and it is documented rather than hidden.
+- **No auth, tenancy or rate limiting.** `GET /api/conversations` lists every
+  conversation. Correct for a single-user local tool; a leak if exposed. Do not deploy
+  this publicly without an authenticating proxy.
+- **Size caps are applied after a document is parsed**, so a hostile file still costs the
+  parse before it is refused (bounded by the 10 MB upload cap and the tag/chunk limits).
+- **`/api/health` shares the worker pool** with chat. Under 100 concurrent chats it
+  exceeded the 200 ms budget in 1 of 3 runs before the index-stampede fix; re-measure if
+  you deploy under real load.
+- **Ingest is GIL-bound** (157 ms of event-loop lag on a 5 MB upload). A process pool is
+  the fix; not worth the complexity at this scale.
