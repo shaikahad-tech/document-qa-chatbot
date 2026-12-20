@@ -279,12 +279,16 @@ def test_chat_stream_without_documents_refuses(tmp_path: Path) -> None:
         frames = parse_sse(body)
         assert frames[-1] == "[DONE]"
         events = [frame for frame in frames if frame != "[DONE]"]
-        assert events[0]["type"] == "token"
-        assert "could not find" in events[0]["text"].lower()
+        # The contract is citations -> token* -> done on every path, including
+        # the empty corpus; this branch used to start with a token.
+        assert events[0]["type"] == "citations"
+        assert events[0]["citations"] == []
+        tokens = [event["text"] for event in events if event["type"] == "token"]
+        assert len(tokens) == 1 and "could not find" in tokens[0].lower()
         assert events[-1]["type"] == "done"
         assert events[-1]["grounded"] is False
         assert events[-1]["refused"] is True
-        assert events[-1]["answer"] == events[0]["text"]
+        assert events[-1]["answer"] == tokens[0]
 
 
 def test_chat_stream_with_unknown_conversation_is_json_404(tmp_path: Path) -> None:
@@ -342,6 +346,9 @@ def test_endpoints_use_the_container_from_app_state(tmp_path: Path) -> None:
 
         def count_chunks(self):
             return 0
+
+        def ping(self):
+            return True
 
         def create_conversation(self, title="New conversation"):
             return "fake-conversation"

@@ -203,6 +203,8 @@ def health(
     documents = chunks = 0
     db = "ok"
     try:
+        if not container.store.ping():
+            raise RuntimeError("store ping failed")
         documents = len(container.store.list_documents())
         chunks = container.store.count_chunks()
     except Exception:
@@ -334,10 +336,15 @@ def _chat(container: Container, payload: ChatRequest) -> ChatResponse:
     conversation_id = _resolve_conversation(container, payload.conversation_id, question)
 
     if _nothing_indexed(container, payload.document_ids):
+        try:
+            message_id = _persist_no_documents(container, conversation_id, question)
+        except Exception as exc:
+            logger.exception("could not persist the no-documents refusal")
+            raise ApiError(503, CHAT_UNAVAILABLE_DETAIL) from exc
         return ChatResponse(
             answer=NO_DOCUMENTS_ANSWER,
             conversation_id=conversation_id,
-            message_id=_persist_no_documents(container, conversation_id, question),
+            message_id=message_id,
             grounded=False,
             refused=True,
         )
@@ -391,9 +398,15 @@ async def _sse_stream(
     """
     try:
         if await run_in_threadpool(_nothing_indexed, container, payload.document_ids):
-            message_id = await run_in_threadpool(
-                _persist_no_documents, container, conversation_id, question
-            )
+            # Frame order is part of the contract: citations first, always.
+            yield _sse({"type": "citations", "citations": []})
+            try:
+                message_id = await run_in_threadpool(
+                    _persist_no_documents, container, conversation_id, question
+                )
+            except Exception as exc:
+                logger.exception("could not persist the no-documents refusal")
+                raise ApiError(503, CHAT_UNAVAILABLE_DETAIL) from exc
             yield _sse({"type": "token", "text": NO_DOCUMENTS_ANSWER})
             yield _sse(
                 {

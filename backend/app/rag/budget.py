@@ -55,7 +55,9 @@ def budget_key(
     normalised = " ".join(_WORD_RE.findall((question or "").lower()))
     scope = ",".join(sorted(document_ids or [])) or "all"
     raw = f"{normalised}|{scope}|{int(corpus_version)}|{int(top_k)}|{float(min_score):.6f}"
-    return hashlib.sha256(raw.encode()).hexdigest()[:32]
+    # ``surrogatepass``: a lone surrogate in a document id used to raise
+    # UnicodeEncodeError inside the cache key and surface as a 503.
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:32]
 
 
 def fit_contexts(

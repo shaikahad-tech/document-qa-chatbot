@@ -15,12 +15,13 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.rag.chunker import chunk_pages
 from app.rag.guardrails import CITATION_RE, REFUSAL, enforce
 from app.rag.pipeline import RAGPipeline, citation_payloads
 from app.rag.prompt import build_prompt
 from app.rag.retriever import MAX_TOP_K, Retriever
 from app.rag.safety import wrap_context
-from app.rag.types import RetrievedChunk, Usage
+from app.rag.types import Page, RetrievedChunk, Usage
 
 
 def _chunk(chunk_id: str, dense: float, lexical: float) -> RetrievedChunk:
@@ -283,3 +284,127 @@ def test_docx_tables_are_indexed(tmp_path: Path) -> None:
 
 def test_usage_defaults_are_serialisable() -> None:
     assert Usage().to_dict()["total_tokens"] == 0
+
+
+# --------------------------------------------------------------------------- #
+# concurrency, corruption and hostile markup
+# --------------------------------------------------------------------------- #
+def test_concurrent_cold_queries_build_the_index_once(tmp_settings, monkeypatch) -> None:
+    """Ten cold requests used to rebuild the whole corpus ten times (867 ms)."""
+    import threading
+
+    from app.rag import store as store_module
+    from app.rag.embeddings import HashingEmbedder
+    from app.rag.store import VectorStore
+
+    builds = 0
+    original_init = store_module._CorpusIndex.__init__
+
+    def counting_init(self, *args, **kwargs):
+        nonlocal builds
+        builds += 1
+        return original_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(store_module._CorpusIndex, "__init__", counting_init)
+
+    vector_store = VectorStore(tmp_settings.db_path)
+    vector_store.init_schema()
+    for index in range(40):
+        vector_store.add_document(
+            {
+                "filename": f"d{index}", "title": f"d{index}", "mime": "text/plain",
+                "size_bytes": 1, "pages": 1, "chunk_count": 1,
+                "source": "upload", "status": "ready", "sha256": f"s{index}",
+            },
+            chunk_pages([Page(text=f"document {index} about topic {index}")], 200, 20),
+            [[0.1] * 8],
+        )
+    retriever = Retriever(HashingEmbedder(dim=tmp_settings.embed_dim), vector_store, tmp_settings)
+    retriever.retrieve("warm up")
+    before = builds
+
+    barrier = threading.Barrier(10)
+
+    def worker() -> None:
+        barrier.wait(timeout=5)
+        retriever.retrieve("topic")
+
+    threads = [threading.Thread(target=worker) for _ in range(10)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert builds == before, "the index was rebuilt during a warm burst"
+
+
+def test_one_corrupt_vector_does_not_disable_retrieval(tmp_settings) -> None:
+    import sqlite3
+
+    from app.rag.embeddings import HashingEmbedder
+    from app.rag.store import VectorStore
+
+    store = VectorStore(tmp_settings.db_path)
+    store.init_schema()
+    document_id = store.add_document(
+        {
+            "filename": "a.txt",
+            "title": "A",
+            "mime": "text/plain",
+            "size_bytes": 1,
+            "pages": 1,
+            "chunk_count": 1,
+            "source": "upload",
+            "status": "ready",
+            "sha256": "sha-a",
+        },
+        chunk_pages([Page(text="widget frames are aluminium")], 200, 20),
+        [[0.1] * 8],
+    )
+    store.add_document(
+        {
+            "filename": "b.txt",
+            "title": "B",
+            "mime": "text/plain",
+            "size_bytes": 1,
+            "pages": 1,
+            "chunk_count": 1,
+            "source": "upload",
+            "status": "ready",
+            "sha256": "sha-b",
+        },
+        chunk_pages([Page(text="rocket engines use liquid oxygen")], 200, 20),
+        [[0.2] * 8],
+    )
+    with sqlite3.connect(tmp_settings.db_path) as connection:
+        connection.execute("UPDATE chunks SET vector = x'0102030405' WHERE document_id = ?", (document_id,))
+
+    retriever = Retriever(HashingEmbedder(dim=tmp_settings.embed_dim), store, tmp_settings)
+    results = retriever.retrieve("liquid oxygen rocket engines")
+
+    assert results, "a single corrupt blob must not empty the whole corpus"
+
+
+def test_hostile_markup_is_refused_before_parsing(tmp_path: Path) -> None:
+    from app.rag.loaders import UnsupportedDocument, load_document
+
+    deep = tmp_path / "deep.html"
+    deep.write_text("<div>" * 300_000 + "hello" + "</div>" * 300_000)
+
+    with pytest.raises(UnsupportedDocument, match="tags"):
+        load_document(deep, "text/html")
+
+
+def test_a_lone_surrogate_id_does_not_crash_the_cache_key() -> None:
+    from app.rag.budget import budget_key
+
+    assert len(budget_key("q", ["\ud800"], 1)) == 32
+
+
+def test_health_reports_a_deleted_database(client, tmp_settings) -> None:
+    Path(tmp_settings.db_path).unlink()
+
+    response = client.get("/api/health")
+
+    assert response.status_code == 503
+    assert response.json()["db"] == "error"

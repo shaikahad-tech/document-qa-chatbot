@@ -236,10 +236,20 @@ def _has_block_ancestor(node: Any) -> bool:
     return False
 
 
+#: A 10 MB HTML file of 900,000 nested tags cost 534 MB of RSS and 19 s to
+#: parse. Markup is rejected on shape before a parser touches it.
+MAX_HTML_TAGS = 200_000
+
+
 def _load_html(path: Path) -> list[Page]:
     from bs4 import BeautifulSoup
 
     raw = path.read_text(encoding="utf-8", errors="replace")
+    if raw.count("<") > MAX_HTML_TAGS:
+        raise UnsupportedDocument(
+            f"The HTML file contains more than {MAX_HTML_TAGS:,} tags, which is not "
+            "a document this service will parse."
+        )
     soup = BeautifulSoup(raw, "html.parser")
 
     # Capture the document title before chrome is stripped: an <h1> often lives

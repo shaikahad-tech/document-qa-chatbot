@@ -5,6 +5,7 @@ Run with ``uvicorn backend.app.main:app --reload`` from the repository root.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -43,6 +44,9 @@ REQUEST_ID_HEADER = "X-Request-ID"
 
 #: Cap for JSON request bodies (uploads are capped separately).
 MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+#: How long a client may stall mid-body before the request is abandoned.
+#: A slowloris that sends 62 of 124 declared bytes held a worker indefinitely.
+BODY_READ_TIMEOUT_SECONDS = 60.0
 
 MISSING_INDEX_HTML = """<!doctype html>
 <html lang="en">
@@ -77,6 +81,16 @@ MISSING_INDEX_HTML = """<!doctype html>
 
 class _BodyTooLarge(Exception):
     """Raised from the receive wrapper when a body exceeds its cap."""
+
+
+async def _too_slow(scope: dict, receive: Callable, send: Callable) -> None:
+    response = JSONResponse(
+        status_code=408,
+        content=ErrorResponse(
+            detail="The request body was not received in time.", code="request_timeout"
+        ).model_dump(),
+    )
+    await response(scope, receive, send)
 
 
 async def _too_large(scope: dict, receive: Callable, send: Callable) -> None:
@@ -148,11 +162,24 @@ class RequestContextMiddleware:
 
             effective_receive = guarded_receive
 
+        if path.startswith("/api/"):
+            limited_receive = effective_receive
+
+            async def timed_receive() -> dict:
+                async with asyncio.timeout(BODY_READ_TIMEOUT_SECONDS):
+                    return await limited_receive()
+
+            effective_receive = timed_receive
+
         started = time.perf_counter()
         try:
             await self.app(scope, effective_receive, send_wrapper)
         except _BodyTooLarge:
             await _too_large(scope, receive, send_wrapper)
+        except TimeoutError:
+            logger.warning("client stalled mid-body on %r; abandoning", scope.get("path"))
+            if status.get("code") is None:
+                await _too_slow(scope, receive, send_wrapper)
         except Exception:
             logger.exception(
                 "request failed id=%s method=%s path=%r duration_ms=%.1f",

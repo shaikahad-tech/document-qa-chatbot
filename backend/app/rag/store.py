@@ -182,7 +182,14 @@ def _encode_vector(vector: Iterable[float]) -> bytes:
 def _decode_vector(blob: bytes | memoryview | None) -> np.ndarray:
     if not blob:
         return np.zeros(0, dtype=np.float32)
-    return np.frombuffer(bytes(blob), dtype=np.float32)
+    raw = bytes(blob)
+    if len(raw) % 4:
+        # A truncated blob (disk corruption, a bad migration) used to raise out
+        # of the index build, which silently disabled retrieval for the whole
+        # corpus. One unreadable vector is not worth losing every document.
+        logger.warning("skipping a vector blob of %d bytes (not a float32 array)", len(raw))
+        return np.zeros(0, dtype=np.float32)
+    return np.frombuffer(raw, dtype=np.float32)
 
 
 class _CorpusIndex:
@@ -337,6 +344,23 @@ class VectorStore:
         if "stored_path" not in columns:
             with self._lock, self._conn:
                 self._conn.execute("ALTER TABLE documents ADD COLUMN stored_path TEXT")
+
+    def ping(self) -> bool:
+        """Cheap liveness probe: the file still exists and answers a query.
+
+        SQLite keeps serving a deleted file through its open handle, so the
+        existence check is what catches ``rm db.sqlite3`` while the app runs —
+        otherwise health reported "ok" for a database that was gone.
+        """
+        try:
+            if not Path(self.db_path).exists():
+                return False
+            with self._lock:
+                self._conn.execute("SELECT 1").fetchone()
+            return True
+        except Exception:
+            logger.warning("store ping failed", exc_info=True)
+            return False
 
     def close(self) -> None:
         """Close the underlying connection."""
@@ -662,15 +686,19 @@ class VectorStore:
                 if self._read_generation() == cached.version:
                     return cached
 
-        with self._lock:  # fetch only; scoring happens outside the lock
-            version = self._read_generation()
-            rows = self._conn.execute(
-                _CHUNK_SELECT + " ORDER BY c.document_id, c.ordinal"
-            ).fetchall()
-        index = _CorpusIndex(version, rows)
+        # Re-check inside the build lock: ten concurrent cold requests used to
+        # build the whole index ten times (867 ms wall for a burst that needs one).
         with self._index_lock:
-            self._index = index
-        return index
+            current = self._index
+            if current is not None and current.version == self._read_generation():
+                return current
+            with self._lock:  # fetch only; scoring happens outside the lock
+                version = self._read_generation()
+                rows = self._conn.execute(
+                    _CHUNK_SELECT + " ORDER BY c.document_id, c.ordinal"
+                ).fetchall()
+            self._index = _CorpusIndex(version, rows)
+            return self._index
 
     # ------------------------------------------------------------------ #
     # conversations
