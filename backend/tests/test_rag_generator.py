@@ -25,7 +25,7 @@ from app.rag.generator import (
     _coverage,
     _sentences,
 )
-from app.rag.guardrails import REFUSAL
+from app.rag.guardrails import MAX_ANSWER_CHARS, REFUSAL, enforce
 from app.rag.prompt import build_prompt
 from app.rag.types import RetrievedChunk
 
@@ -368,3 +368,24 @@ def test_an_out_of_scope_question_is_refused_even_when_a_word_coincides() -> Non
     answer = ExtractiveGenerator().generate("What is the half-life of carbon-14?", contexts)
 
     assert answer.text == REFUSAL
+
+
+# --------------------------------------------------------------------------- #
+# 9. a runaway answer reaches the guardrail and is capped there
+# --------------------------------------------------------------------------- #
+def test_a_runaway_extractive_answer_is_capped_by_the_guardrail() -> None:
+    """A single 5,003-word "sentence" used to be served whole and marked grounded.
+
+    ``enforce`` is the last line before the answer is stored and rendered, so it
+    is where an oversized answer has to stop - whatever produced it.
+    """
+    contexts = [_context(" ".join(["light"] * 5000) + " propagates.", 0.9)]
+
+    answer = ExtractiveGenerator().generate("How is light propagated?", contexts)
+    assert len(answer.text) > MAX_ANSWER_CHARS
+
+    cleaned, grounded, notes = enforce(answer.text, contexts)
+
+    assert len(cleaned) <= MAX_ANSWER_CHARS
+    assert any("truncated" in note for note in notes)
+    assert grounded is True

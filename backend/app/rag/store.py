@@ -17,10 +17,24 @@ outside the lock and reused until :meth:`VectorStore.corpus_version` changes.
 Vectors are stored as raw ``float32`` BLOBs - 4 bytes per dimension, no JSON
 overhead - and similarity is brute-force cosine over the candidate set with
 numpy, which is exact and more than fast enough for a document QA workload.
+
+Read contract: a search never returns a chunk that a *completed* delete has
+already removed. Scoring happens on a snapshot outside the lock, so before
+handing results back the snapshot is re-validated against the live corpus
+version; if a delete or an insert committed meanwhile the search re-scores
+against the new version, and after ``_SNAPSHOT_RETRIES`` attempts it drops the
+hits whose row is gone (see :meth:`VectorStore._revalidated`). That is what
+makes "a user deletes a document while a question about it is in flight"
+safe: the answer cannot cite a chunk id that no longer exists.
+
+Vectors must all come from one embedding model. ``EMBED_DIM`` is part of the
+storage format, not a tunable: changing it does not migrate the existing rows,
+so the corpus has to be re-ingested (see :func:`_fit_columns`).
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -28,7 +42,7 @@ import sqlite3
 import threading
 import uuid
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -112,6 +126,14 @@ _UNIQUE_SHA_INDEX = (
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_sha256 "
     "ON documents(sha256) WHERE sha256 IS NOT NULL"
 )
+
+#: Columns added after the first release, with their SQL type. ``_migrate``
+#: adds whichever ones a database written by an older version is missing.
+_ADDED_COLUMNS = (("sha256", "TEXT"), ("stored_path", "TEXT"))
+
+#: A read that races a write re-scores at most this many times before falling
+#: back to dropping the hits whose ``chunks`` row no longer exists.
+_SNAPSHOT_RETRIES = 3
 
 _DOCUMENT_COLUMNS = (
     "id",
@@ -200,10 +222,22 @@ class _CorpusIndex:
     and one posting-list walk instead of N BLOB decodes and N Python loops.
     """
 
-    __slots__ = ("document_ids", "matrix", "norms", "ordinals", "postings", "rows", "version")
+    __slots__ = (
+        "_dimension_warned",
+        "document_ids",
+        "matrix",
+        "norms",
+        "ordinals",
+        "postings",
+        "rows",
+        "version",
+    )
 
     def __init__(self, version: int, rows: list[Any]) -> None:
         self.version = version
+        #: Set by :meth:`dense_scores`, so a dimension mismatch is reported
+        #: once per build instead of once per query.
+        self._dimension_warned = False
         #: Chunk metadata (never the raw BLOBs), in ``(document_id, ordinal)`` order.
         self.rows = [VectorStore._chunk_row_dict(row) for row in rows]
         self.document_ids = [row["document_id"] for row in self.rows]
@@ -229,7 +263,26 @@ class _CorpusIndex:
         )
 
     def dense_scores(self, query: np.ndarray) -> np.ndarray:
-        """Cosine similarity of every row against a unit-norm ``query``."""
+        """Cosine similarity of every row against a unit-norm ``query``.
+
+        A query whose dimension differs from the stored vectors is fitted by
+        truncation or zero-padding (:func:`_fit_columns`) and warned about once
+        per build: the scores are then computed on a prefix of the real
+        vectors and are not comparable with the embedder's own.
+        """
+        stored = self.matrix.shape[1]
+        if query.size != stored and not self._dimension_warned:
+            self._dimension_warned = True
+            logger.warning(
+                "query vector has %d dimensions but the stored vectors have %d: "
+                "scoring on a %s vector, so similarities no longer mean what the "
+                "embedder computes. Changing EMBED_DIM does not re-embed the "
+                "existing corpus - delete and re-ingest the documents after a "
+                "dimension change.",
+                query.size,
+                stored,
+                "truncated" if stored > query.size else "zero-padded",
+            )
         matrix = _fit_columns(self.matrix, query.size)
         norms = self.norms if matrix is self.matrix else np.linalg.norm(matrix, axis=1)
         live = norms > 0
@@ -251,7 +304,16 @@ def _stack(blobs: Iterable[bytes | memoryview | None]) -> np.ndarray:
 
 
 def _fit_columns(matrix: np.ndarray, dim: int) -> np.ndarray:
-    """Truncate or zero-pad a matrix to ``dim`` columns (dimension migration)."""
+    """Truncate or zero-pad a matrix to ``dim`` columns (dimension migration).
+
+    A fidelity fallback, not a migration: a corpus embedded at one dimension
+    and queried at another is scored on a truncated (or zero-padded) prefix of
+    each vector, so the same chunk's cosine moves - an all-ones 4-d chunk
+    scores 1.0 against a 4-d query and 0.5 against a 16-d one. ``EMBED_DIM``
+    is part of the storage format, so changing it requires re-ingesting every
+    document; :meth:`_CorpusIndex.dense_scores` warns the first time it has to
+    fit the columns of a build.
+    """
     current = matrix.shape[1]
     if current == dim:
         return matrix
@@ -294,19 +356,37 @@ class VectorStore:
         raw_path = str(db_path)
         self._in_memory = raw_path == ":memory:"
         self.db_path = Path(raw_path) if not self._in_memory else Path(":memory:")
-        if not self._in_memory:
-            self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
         self._index_lock = threading.Lock()
         self._index: _CorpusIndex | None = None
-        self._conn = sqlite3.connect(
-            ":memory:" if self._in_memory else str(self.db_path),
-            check_same_thread=False,
-        )
-        self._conn.row_factory = sqlite3.Row
-        self._configure()
-        self.init_schema()
+        self._conn: sqlite3.Connection | None = None
+        try:
+            if not self._in_memory:
+                self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(
+                ":memory:" if self._in_memory else str(self.db_path),
+                check_same_thread=False,
+            )
+            self._conn.row_factory = sqlite3.Row
+            self._configure()
+            self.init_schema()
+        except (sqlite3.Error, OSError) as exc:
+            # A read-only file, a read-only *directory* (WAL has to create the
+            # -wal/-shm files next to the database) or an unwritable parent used
+            # to surface as a bare OperationalError from three frames down, with
+            # no hint of which path was at fault. Name the path and the fix.
+            if self._conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.close()
+                self._conn = None
+            raise RuntimeError(
+                f"cannot open the document store at {self.db_path}: {exc}. "
+                "The database file and the directory that contains it must both "
+                "be writable by this process: SQLite creates -wal and -shm files "
+                "next to the database, so a read-only directory is fatal even "
+                "when the file itself is writable."
+            ) from exc
 
     # ------------------------------------------------------------------ #
     # setup
@@ -323,27 +403,57 @@ class VectorStore:
         with self._lock, self._conn:  # single transaction
             self._conn.executescript(_SCHEMA)
         self._migrate()
+        with self._lock, self._conn:
+            self._create_unique_sha_index()
+
+    def _create_unique_sha_index(self) -> None:
+        """Create the duplicate-upload index, resolving legacy duplicates first.
+
+        A database written before the index existed can already hold two rows
+        with the same ``sha256``. ``CREATE UNIQUE INDEX`` then fails, and the
+        store used to carry on *without* any protection - forever, re-warning
+        on every start - so a third copy of the same content was accepted and
+        ``get_document_by_sha256`` returned an arbitrary row. Keeping the newest
+        row per hash (its chunks cascade away with the others) restores the one
+        row per ``sha256`` invariant that dedupe depends on.
+
+        The caller must hold ``self._lock`` and a transaction.
+        """
         try:
-            with self._lock, self._conn:
-                self._conn.execute(_UNIQUE_SHA_INDEX)
+            self._conn.execute(_UNIQUE_SHA_INDEX)
+            return
         except sqlite3.IntegrityError:
-            # A database written before the index existed can already hold
-            # duplicates; creating the index would fail. Keep serving and say so.
-            logger.warning(
-                "documents.sha256 already contains duplicates: duplicate-upload "
-                "protection is inactive until they are removed"
-            )
+            pass
+        removed = self._conn.execute(
+            "DELETE FROM documents WHERE sha256 IS NOT NULL AND rowid NOT IN "
+            "(SELECT MAX(rowid) FROM documents WHERE sha256 IS NOT NULL GROUP BY sha256)"
+        ).rowcount
+        logger.warning(
+            "documents.sha256 contained duplicates: removed %d older row(s) and "
+            "re-created the unique index",
+            removed,
+        )
+        self._conn.execute(_UNIQUE_SHA_INDEX)
 
     def _migrate(self) -> None:
-        """Add the columns a database written by an older version is missing."""
+        """Add the columns a database written by an older version is missing.
+
+        Missing *tables* are created by ``_SCHEMA``; a missing *column* needs an
+        ``ALTER TABLE``. A database predating ``sha256`` used to crash the
+        constructor here, because the unique index below references a column
+        that did not exist yet.
+        """
         with self._lock:
             columns = {
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(documents)").fetchall()
             }
-        if "stored_path" not in columns:
+        for name, sql_type in _ADDED_COLUMNS:
+            if name in columns:
+                continue
             with self._lock, self._conn:
-                self._conn.execute("ALTER TABLE documents ADD COLUMN stored_path TEXT")
+                self._conn.execute(f"ALTER TABLE documents ADD COLUMN {name} {sql_type}")
+            logger.info("migrated documents: added the %s column", name)
 
     def ping(self) -> bool:
         """Cheap liveness probe: the file still exists and answers a query.
@@ -391,9 +501,17 @@ class VectorStore:
         return int(row["generation"]) if row else 0
 
     def _bump_generation(self) -> None:
-        """Bump the counter. The caller must hold ``self._lock`` and a transaction."""
+        """Bump the counter. The caller must hold ``self._lock`` and a transaction.
+
+        An upsert, not an ``UPDATE``: this row is the *only* invalidation
+        mechanism, so a database restored from a partial dump that omitted the
+        one-row table froze the counter at 0 forever - ``UPDATE ... WHERE id = 1``
+        matched nothing and every read kept serving the index built at version 0.
+        Re-creating the row on the first bump makes the counter self-healing.
+        """
         self._conn.execute(
-            "UPDATE corpus_generation SET generation = generation + 1 WHERE id = 1"
+            "INSERT INTO corpus_generation (id, generation) VALUES (1, 1) "
+            "ON CONFLICT(id) DO UPDATE SET generation = generation + 1"
         )
 
     # ------------------------------------------------------------------ #
@@ -419,6 +537,7 @@ class VectorStore:
         document_id = _as_text(meta.get("id")) or _new_id()
         created_at = meta.get("created_at")
         created_text = created_at if isinstance(created_at, str) else _utc_now()
+        stored_path = _as_text(meta.get("stored_path"))
 
         document_row = (
             document_id,
@@ -432,14 +551,19 @@ class VectorStore:
             _as_text(meta.get("source"), "upload"),
             _as_text(meta.get("status"), "ready"),
             meta.get("sha256"),
-            _as_text(meta.get("stored_path")) or None,
+            # Absolute: a relative path is only meaningful against the cwd of
+            # whoever wrote it, and resolving it at delete time against a
+            # different cwd leaked the file (or pointed the guard at the wrong
+            # one). Resolving here, at write time, is the same cwd the ingestor
+            # meant.
+            str(Path(stored_path).resolve()) if stored_path else None,
         )
 
         chunk_rows: list[tuple[Any, ...]] = []
+        chunk_ids: list[str] = []
         for chunk, vector in zip(chunks, vectors, strict=True):
             chunk_id = chunk.id or _new_id()
-            chunk.id = chunk_id
-            chunk.document_id = document_id
+            chunk_ids.append(chunk_id)
             chunk_rows.append(
                 (
                     chunk_id,
@@ -471,6 +595,12 @@ class VectorStore:
                 chunk_rows,
             )
             self._bump_generation()
+        # Only now, after the commit: the caller's objects must never carry ids
+        # for rows a rollback removed (a caller that logs or re-uses them would
+        # hand out citations that resolve to nothing).
+        for chunk, chunk_id in zip(chunks, chunk_ids, strict=True):
+            chunk.id = chunk_id
+            chunk.document_id = document_id
         logger.info(
             "stored document %s (%s) with %d chunks",
             document_id,
@@ -525,7 +655,14 @@ class VectorStore:
         return True
 
     def _unlink_stored(self, stored_path: str | None) -> None:
-        """Remove an upload file, but only if it really lives under ``upload_dir``."""
+        """Remove an upload file, but only if it really lives under ``upload_dir``.
+
+        ``add_document`` stores an absolute path, so this is cwd-independent for
+        every row written by this version. A row written by an older version can
+        still hold a relative path; it is resolved against the current working
+        directory (the best reference point left) and refused by the guard when
+        that lands outside ``upload_dir`` - a leak, never a wrong deletion.
+        """
         if not stored_path or self.upload_dir is None:
             return
         root = Path(self.upload_dir).resolve()
@@ -576,7 +713,17 @@ class VectorStore:
         document_ids: list[str] | None = None,
         min_score: float = 0.0,
     ) -> list[RetrievedChunk]:
-        """Brute-force cosine similarity search over the (filtered) index."""
+        """Brute-force cosine similarity search over the (filtered) index.
+
+        ``min_score`` is an inclusive floor on the dense cosine, compared in
+        ``float64``: the scores are ``float32`` (that is how vectors are stored)
+        and they are widened for the comparison, so a threshold finer than the
+        ``float32`` resolution around a score is honoured instead of being
+        rounded onto it. Cast the score, never the caller's floor.
+
+        The results are re-validated against the live corpus before they are
+        returned - see :meth:`_revalidated`.
+        """
         if top_k <= 0:
             return []
         query = np.asarray(list(vector), dtype=np.float32).ravel()
@@ -585,20 +732,32 @@ class VectorStore:
         query_norm = float(np.linalg.norm(query))
         if query_norm == 0.0:
             return []
-        query = query / query_norm
+        unit_query = query / query_norm
+        return self._revalidated(
+            lambda: self._dense_hits(unit_query, top_k, document_ids, min_score)
+        )
 
+    def _dense_hits(
+        self,
+        query: np.ndarray,
+        top_k: int,
+        document_ids: list[str] | None,
+        min_score: float,
+    ) -> tuple[int, list[RetrievedChunk]]:
+        """Score ``query`` against one snapshot; returns ``(version, hits)``."""
         corpus = self._corpus()
         if not len(corpus):
-            return []
+            return corpus.version, []
 
         scores = corpus.dense_scores(query)
         mask = corpus.scope_mask(document_ids)
         scores = np.where(mask, scores, -np.inf)
-        candidates = np.flatnonzero((scores >= min_score) & np.isfinite(scores))
+        comparable = scores.astype(np.float64)
+        candidates = np.flatnonzero((comparable >= min_score) & np.isfinite(comparable))
         if not candidates.size:
-            return []
+            return corpus.version, []
         ordered = _rank(corpus, candidates, scores[candidates])[:top_k]
-        return [
+        return corpus.version, [
             self._to_retrieved(
                 corpus.rows[position],
                 score=float(scores[position]),
@@ -613,22 +772,34 @@ class VectorStore:
         top_k: int = 5,
         document_ids: list[str] | None = None,
     ) -> list[RetrievedChunk]:
-        """IDF-weighted lexical search over chunk text (no vector needed)."""
+        """IDF-weighted lexical search over chunk text (no vector needed).
+
+        The results are re-validated against the live corpus exactly as
+        :meth:`search` does - see :meth:`_revalidated`.
+        """
         if top_k <= 0:
             return []
         query_terms = list(dict.fromkeys(_tokenise(query)))
         if not query_terms:
             return []
+        return self._revalidated(lambda: self._keyword_hits(query_terms, top_k, document_ids))
 
+    def _keyword_hits(
+        self,
+        query_terms: list[str],
+        top_k: int,
+        document_ids: list[str] | None,
+    ) -> tuple[int, list[RetrievedChunk]]:
+        """Score ``query_terms`` against one snapshot; returns ``(version, hits)``."""
         corpus = self._corpus()
         total = len(corpus)
         if not total:
-            return []
+            return corpus.version, []
 
         mask = corpus.scope_mask(document_ids)
         in_scope = int(mask.sum())
         if not in_scope:
-            return []
+            return corpus.version, []
 
         weights: dict[str, float] = {}
         for term in query_terms:
@@ -638,9 +809,8 @@ class VectorStore:
             document_frequency = int(mask[postings[0]].sum())
             if document_frequency:
                 weights[term] = _idf(document_frequency, in_scope)
-        weight_total = sum(weights.values())
-        if weight_total <= 0:
-            return []
+        if sum(weights.values()) <= 0:
+            return corpus.version, []
 
         matched = np.zeros(total, dtype=np.float64)
         for term in query_terms:
@@ -658,19 +828,19 @@ class VectorStore:
 
         candidates = np.flatnonzero(matched > 0.0)
         if not candidates.size:
-            return []
-        # Normalise by the best match in this query. Dividing by ``weight_total``
-        # clipped every chunk that covered the whole query to exactly 1.0, so a
-        # term appearing ten times scored the same as one appearance and the
-        # ordering fell back to ordinal.
-        best = float(matched[candidates].max()) or 1.0
-        scores = np.minimum(1.0, matched[candidates] / best)
-        ordered = _rank(corpus, candidates, scores)[:top_k]
-        return [
+            return corpus.version, []
+        # Normalise by the best match in this query. Dividing by
+        # ``sum(weights)`` clipped every chunk that covered the whole query to
+        # exactly 1.0, so a term appearing ten times scored the same as one
+        # appearance and the ordering fell back to ordinal.
+        best = float(matched[candidates].max())
+        normalised = np.minimum(1.0, matched / best)
+        ordered = _rank(corpus, candidates, normalised[candidates])[:top_k]
+        return corpus.version, [
             self._to_retrieved(
                 corpus.rows[position],
-                score=float(np.minimum(1.0, matched[position] / best)),
-                lexical_score=float(np.minimum(1.0, matched[position] / best)),
+                score=float(normalised[position]),
+                lexical_score=float(normalised[position]),
             )
             for position in ordered
         ]
@@ -678,6 +848,49 @@ class VectorStore:
     # ------------------------------------------------------------------ #
     # retrieval index
     # ------------------------------------------------------------------ #
+    def _revalidated(
+        self,
+        produce: Callable[[], tuple[int, list[RetrievedChunk]]],
+    ) -> list[RetrievedChunk]:
+        """Return hits scored on a snapshot that is still the live corpus.
+
+        ``produce`` scores one snapshot and reports the version it used. The
+        contract is that no hit outlives the snapshot it was scored on: if a
+        delete (or an insert) committed while we were scoring, the snapshot is
+        stale and we re-score against the new version, up to
+        ``_SNAPSHOT_RETRIES`` times. If the corpus is *still* moving after that,
+        the hits are filtered against the live ``chunks`` table, so a chunk id
+        that a completed delete removed is never handed back.
+
+        This is the "delete while a read is in flight" guarantee: a caller can
+        always resolve every returned ``chunk_id``, and a question asked while
+        its document is being deleted cannot be grounded in that document.
+        """
+        results: list[RetrievedChunk] = []
+        for _ in range(_SNAPSHOT_RETRIES):
+            version, results = produce()
+            if self._is_live(version):
+                return results
+        return self._drop_deleted(results)
+
+    def _is_live(self, version: int) -> bool:
+        """True when ``version`` is still the committed corpus version."""
+        with self._lock:
+            return self._read_generation() == version
+
+    def _drop_deleted(self, results: list[RetrievedChunk]) -> list[RetrievedChunk]:
+        """Drop the hits whose ``chunks`` row is gone (last-resort re-check)."""
+        if not results:
+            return []
+        chunk_ids = list(dict.fromkeys(result.chunk_id for result in results))
+        placeholders = ", ".join("?" for _ in chunk_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id FROM chunks WHERE id IN ({placeholders})", chunk_ids
+            ).fetchall()
+        live = {row["id"] for row in rows}
+        return [result for result in results if result.chunk_id in live]
+
     def _corpus(self) -> _CorpusIndex:
         """The cached corpus snapshot, rebuilt only when the version moves."""
         cached = self._index

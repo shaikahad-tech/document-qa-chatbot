@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
 import time
@@ -811,23 +812,7 @@ def test_an_older_database_gains_the_stored_path_column(tmp_path: Path) -> None:
     """A database created before upload tracking existed must still work."""
     path = tmp_path / "legacy.sqlite3"
     legacy = sqlite3.connect(path)
-    legacy.executescript(
-        """
-        CREATE TABLE documents (
-            id           TEXT PRIMARY KEY,
-            filename     TEXT NOT NULL DEFAULT '',
-            title        TEXT NOT NULL DEFAULT '',
-            mime         TEXT NOT NULL DEFAULT 'text/plain',
-            size_bytes   INTEGER NOT NULL DEFAULT 0,
-            pages        INTEGER NOT NULL DEFAULT 0,
-            chunk_count  INTEGER NOT NULL DEFAULT 0,
-            created_at   TEXT NOT NULL,
-            source       TEXT NOT NULL DEFAULT 'upload',
-            status       TEXT NOT NULL DEFAULT 'ready',
-            sha256       TEXT
-        );
-        """
-    )
+    _legacy_documents_table(legacy, with_stored_path=False)
     legacy.commit()
     legacy.close()
 
@@ -840,4 +825,262 @@ def test_an_older_database_gains_the_stored_path_column(tmp_path: Path) -> None:
 
     assert store.get_document(document_id)["title"] == "Legacy"
     assert store.corpus_version() >= 1
+    store.close()
+
+# --------------------------------------------------------------------------- #
+# a read that races a write (delete while a question is in flight)
+# --------------------------------------------------------------------------- #
+def test_a_read_that_races_a_delete_never_returns_deleted_chunk_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An in-flight read must not hand back ids a completed delete removed."""
+    store = _store(tmp_path)
+    victim = _add(store, ["victim one", "victim two"], [_unit(1, 0, 0, 0)] * 2, title="Victim")
+    keeper = _add(store, ["keeper"], [_unit(1, 0, 0, 0)], title="Keeper")
+
+    stale = store._corpus()  # the snapshot a read took just before the delete
+    monkeypatch.setattr(store, "_corpus", lambda: stale)
+    assert store.delete_document(victim) is True
+
+    hits = store.search(_unit(1, 0, 0, 0), top_k=10, min_score=-2.0)
+    assert [hit.document_id for hit in hits] == [keeper]
+
+    lexical = store.keyword_search("victim keeper", top_k=10)
+    assert {hit.document_id for hit in lexical} == {keeper}
+
+
+def test_a_read_re_scores_when_the_corpus_moved_while_it_was_scoring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The contract is "re-score", not just "drop": new documents show up."""
+    store = _store(tmp_path)
+    alpha = _add(store, ["alpha"], [_unit(1, 0, 0, 0)], title="Alpha")
+    stale = store._corpus()
+    beta = _add(store, ["beta"], [_unit(1, 0, 0, 0)], title="Beta")
+
+    real = store._corpus
+    calls = {"n": 0}
+
+    def first_snapshot_is_stale():
+        calls["n"] += 1
+        return stale if calls["n"] == 1 else real()
+
+    monkeypatch.setattr(store, "_corpus", first_snapshot_is_stale)
+
+    hits = store.search(_unit(1, 0, 0, 0), top_k=10, min_score=-2.0)
+    assert calls["n"] >= 2  # it re-scored instead of serving the stale hits
+    assert {hit.document_id for hit in hits} == {alpha, beta}
+
+
+# --------------------------------------------------------------------------- #
+# the corpus version counter heals itself
+# --------------------------------------------------------------------------- #
+def test_a_missing_corpus_generation_row_is_recreated_by_the_next_write(
+    tmp_path: Path,
+) -> None:
+    """The counter is the only invalidation path: losing its row must not freeze it."""
+    store = _store(tmp_path)
+    alpha = _add(store, ["alpha"], [_unit(1, 0)], title="Alpha")
+    with store._lock, store._conn:
+        store._conn.execute("DELETE FROM corpus_generation")
+
+    assert store.corpus_version() == 0
+    store.search(_unit(1, 0), top_k=5, min_score=-2.0)  # warm the cache at version 0
+
+    beta = _add(store, ["beta"], [_unit(1, 0)], title="Beta")
+
+    assert store.corpus_version() >= 1
+    found = {hit.document_id for hit in store.search(_unit(1, 0), top_k=10, min_score=-2.0)}
+    assert found == {alpha, beta}
+    assert {hit.document_id for hit in store.keyword_search("beta", top_k=10)} == {beta}
+
+
+# --------------------------------------------------------------------------- #
+# the caller's Chunk objects
+# --------------------------------------------------------------------------- #
+def test_a_failed_insert_leaves_the_callers_chunks_untouched(tmp_path: Path) -> None:
+    """Ids are assigned only after the commit: a rollback must not leave phantoms."""
+    store = _store(tmp_path)
+    chunks = _chunks(["fine", "broken"])
+    chunks[1].text = None  # type: ignore[assignment]  # NOT NULL violation on insert
+
+    with pytest.raises(sqlite3.IntegrityError):
+        store.add_document({"title": "Broken"}, chunks, [_unit(1, 0), _unit(0, 1)])
+
+    assert store.list_documents() == []
+    assert [chunk.id for chunk in chunks] == [None, None]
+    assert [chunk.document_id for chunk in chunks] == [None, None]
+
+    committed = _chunks(["fine"])
+    document_id = store.add_document({"title": "Fine"}, committed, [_unit(1, 0)])
+    assert committed[0].id
+    assert committed[0].document_id == document_id
+
+
+# --------------------------------------------------------------------------- #
+# stored upload paths are absolute
+# --------------------------------------------------------------------------- #
+def test_a_relative_stored_path_is_stored_absolute_so_a_chdir_cannot_orphan_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delete must not resolve the upload path against whatever cwd it finds."""
+    monkeypatch.chdir(tmp_path)
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    blob = uploads / "rel.txt"
+    blob.write_text("x", encoding="utf-8")
+
+    db = tmp_path / "rag.sqlite3"
+    store = VectorStore(db)
+    store.upload_dir = uploads
+    document_id = store.add_document(
+        {"title": "Relative", "stored_path": "uploads/rel.txt"},
+        _chunks(["x"]),
+        [_unit(1, 0)],
+    )
+
+    raw = sqlite3.connect(db)
+    try:
+        stored = raw.execute(
+            "SELECT stored_path FROM documents WHERE id = ?", (document_id,)
+        ).fetchone()[0]
+    finally:
+        raw.close()
+    assert Path(stored).is_absolute()
+    assert Path(stored) == blob
+
+    monkeypatch.chdir(uploads)  # the working directory changed since ingestion
+    assert store.delete_document(document_id) is True
+    assert not blob.exists()
+
+
+# --------------------------------------------------------------------------- #
+# min_score is a float64 floor
+# --------------------------------------------------------------------------- #
+def test_min_score_is_compared_in_float64_not_float32(tmp_path: Path) -> None:
+    """A floor just above a float32 score used to round onto it and match."""
+    store = _store(tmp_path)
+    _add(store, ["exact"], [_unit(1, 0, 0, 0)])
+
+    assert len(store.search(_unit(1, 0, 0, 0), top_k=5, min_score=1.0)) == 1  # inclusive
+    assert store.search(_unit(1, 0, 0, 0), top_k=5, min_score=1.0 + 1e-9) == []
+
+
+# --------------------------------------------------------------------------- #
+# a dimension change is not silent
+# --------------------------------------------------------------------------- #
+def test_a_dimension_mismatch_warns_once_per_build(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    store = _store(tmp_path)
+    _add(store, ["alpha"], [_unit(1, 0, 0, 0)])
+
+    with caplog.at_level(logging.WARNING, logger="app.rag.store"):
+        assert len(store.search(_unit(1, 0), top_k=5, min_score=-2.0)) == 1
+        assert len(store.search(_unit(0, 1), top_k=5, min_score=-2.0)) == 1
+
+    warnings = [
+        record.getMessage() for record in caplog.records if "dimensions" in record.getMessage()
+    ]
+    assert len(warnings) == 1
+    assert "2" in warnings[0]
+    assert "4" in warnings[0]
+    assert "re-ingest" in warnings[0]
+
+
+# --------------------------------------------------------------------------- #
+# an unusable database fails with an actionable message
+# --------------------------------------------------------------------------- #
+def test_an_unwritable_database_raises_a_clear_error(tmp_path: Path) -> None:
+    path = tmp_path / "readonly.sqlite3"
+    VectorStore(path).close()
+    path.chmod(0o444)
+
+    with pytest.raises(RuntimeError) as caught:
+        VectorStore(path)
+    assert "readonly.sqlite3" in str(caught.value)
+    assert "writable" in str(caught.value)
+
+
+def test_a_database_in_an_unwritable_directory_raises_a_clear_error(tmp_path: Path) -> None:
+    read_only_dir = tmp_path / "locked"
+    read_only_dir.mkdir()
+    read_only_dir.chmod(0o555)
+
+    with pytest.raises(RuntimeError) as caught:
+        VectorStore(read_only_dir / "docqa.sqlite3")
+    assert "locked" in str(caught.value)
+    assert "writable" in str(caught.value)
+
+
+# --------------------------------------------------------------------------- #
+# legacy databases
+# --------------------------------------------------------------------------- #
+def _legacy_documents_table(
+    conn: sqlite3.Connection, *, with_sha256: bool = True, with_stored_path: bool = True
+) -> None:
+    """Create the ``documents`` table as an older release left it."""
+    columns = [
+        "id           TEXT PRIMARY KEY",
+        "filename     TEXT NOT NULL DEFAULT ''",
+        "title        TEXT NOT NULL DEFAULT ''",
+        "mime         TEXT NOT NULL DEFAULT 'text/plain'",
+        "size_bytes   INTEGER NOT NULL DEFAULT 0",
+        "pages        INTEGER NOT NULL DEFAULT 0",
+        "chunk_count  INTEGER NOT NULL DEFAULT 0",
+        "created_at   TEXT NOT NULL",
+        "source       TEXT NOT NULL DEFAULT 'upload'",
+        "status       TEXT NOT NULL DEFAULT 'ready'",
+    ]
+    if with_sha256:
+        columns.append("sha256       TEXT")
+    if with_stored_path:
+        columns.append("stored_path  TEXT")
+    conn.execute("CREATE TABLE documents (\n    " + ",\n    ".join(columns) + "\n)")
+
+
+def test_a_database_without_the_sha256_column_is_migrated(tmp_path: Path) -> None:
+    """The unique index references ``sha256``: a missing column used to crash."""
+    path = tmp_path / "ancient.sqlite3"
+    legacy = sqlite3.connect(path)
+    _legacy_documents_table(legacy, with_sha256=False)
+    legacy.execute(
+        "INSERT INTO documents (id, filename, title, created_at) "
+        "VALUES ('old', 'old.txt', 'Old', '2023-01-01T00:00:00+00:00')"
+    )
+    legacy.commit()
+    legacy.close()
+
+    store = VectorStore(path)
+    assert [document["title"] for document in store.list_documents()] == ["Old"]
+
+    store.add_document({"title": "New", "sha256": "abc"}, _chunks(["text"]), [_unit(1, 0)])
+    with pytest.raises(sqlite3.IntegrityError):
+        store.add_document({"title": "Dup", "sha256": "abc"}, _chunks(["more"]), [_unit(0, 1)])
+    store.close()
+
+
+def test_a_legacy_database_with_duplicate_hashes_regains_duplicate_protection(
+    tmp_path: Path,
+) -> None:
+    """Duplicate protection used to be silently off for good on such a database."""
+    path = tmp_path / "dupes.sqlite3"
+    legacy = sqlite3.connect(path)
+    _legacy_documents_table(legacy)
+    for document_id, title, sha256 in (("a", "A", "dupe"), ("b", "B", "dupe"), ("c", "C", None)):
+        legacy.execute(
+            "INSERT INTO documents (id, filename, title, created_at, sha256) "
+            "VALUES (?, ?, ?, '2023-01-01T00:00:00+00:00', ?)",
+            (document_id, f"{document_id}.txt", title, sha256),
+        )
+    legacy.commit()
+    legacy.close()
+
+    store = VectorStore(path)
+
+    # The newest row per hash survives, so the lookup dedupe depends on is exact.
+    assert {document["id"] for document in store.list_documents()} == {"b", "c"}
+    assert store.get_document_by_sha256("dupe")["id"] == "b"
+    with pytest.raises(sqlite3.IntegrityError):
+        store.add_document({"title": "Third", "sha256": "dupe"}, _chunks(["x"]), [_unit(1, 0)])
     store.close()

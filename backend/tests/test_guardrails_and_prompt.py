@@ -13,7 +13,13 @@ from __future__ import annotations
 import re
 
 import pytest
-from app.rag.guardrails import CITATION_RE, REFUSAL, enforce, strip_invalid_citations
+from app.rag.guardrails import (
+    CITATION_RE,
+    MAX_ANSWER_CHARS,
+    REFUSAL,
+    enforce,
+    strip_invalid_citations,
+)
 from app.rag.prompt import SYSTEM_PROMPT, build_messages, build_prompt, format_contexts
 from app.rag.types import RetrievedChunk
 
@@ -345,3 +351,164 @@ def test_enforce_is_idempotent_on_a_clean_grounded_answer(contexts) -> None:
     once, _, _ = enforce(answer, contexts)
     twice, _, _ = enforce(once, contexts)
     assert once == twice
+
+
+# --------------------------------------------------------------------------- #
+# guardrail notes must state exactly what changed, in the marker's own terms
+# --------------------------------------------------------------------------- #
+def test_a_note_counts_markers_not_indices_and_quotes_the_text() -> None:
+    """``[1, 9, 9]`` is one marker carrying two distinct bad indices, not two markers."""
+    cleaned, notes = strip_invalid_citations("Both effects [1, 9, 9].", 2)
+
+    assert cleaned == "Both effects [1]."
+    assert len(notes) == 1
+    assert "1 citation marker" in notes[0]
+    assert "citation markers" not in notes[0]
+    assert "[1, 9, 9]" in notes[0] and "[1]" in notes[0]
+
+
+def test_a_rewritten_group_is_reported_not_only_the_removal() -> None:
+    """A group edited in place (``[1, 9]`` -> ``[1]``) used to be silently rewritten."""
+    cleaned, notes = strip_invalid_citations("Both effects [1, 9].", 2)
+
+    assert cleaned == "Both effects [1]."
+    assert notes, "a rewritten marker must be reported"
+    assert any("[1, 9]" in note and "-> [1]" in note for note in notes)
+
+
+def test_a_note_quotes_a_non_ascii_marker_as_written() -> None:
+    """The note used to reprint the parsed integer (``[123]``) instead of the text."""
+    cleaned, notes = strip_invalid_citations("Claim [\u0661\u0662\u0663].", 2)
+
+    assert cleaned == "Claim."
+    assert notes
+    assert "\u0661\u0662\u0663" in notes[0]
+    assert "[123]" not in notes[0]
+
+
+def test_a_note_with_no_contexts_does_not_print_an_empty_range() -> None:
+    """``outside 1..0`` is not a range anyone can act on."""
+    cleaned, notes = strip_invalid_citations("Claim [1].", 0)
+
+    assert cleaned == "Claim."
+    assert notes
+    assert "1..0" not in notes[0]
+    assert "no contexts" in notes[0]
+
+
+def test_a_repeated_removed_marker_is_counted_every_time() -> None:
+    cleaned, notes = strip_invalid_citations("One [9], two [9].", 2)
+
+    assert cleaned == "One, two."
+    assert notes
+    assert "2 citation markers" in notes[0]
+    assert "[9] x2" in notes[0]
+
+
+# --------------------------------------------------------------------------- #
+# unicode digits: a marker the frontend cannot chip must not survive as a citation
+# --------------------------------------------------------------------------- #
+def test_the_citation_grammar_is_ascii_only() -> None:
+    """The UI chips ``\\[(\\d+)\\]`` with ASCII digits; the parser must agree."""
+    assert CITATION_RE.search("[1]") is not None
+    for marker in ("[\u0661]", "[\uff11]", "[\u0967]"):
+        assert CITATION_RE.search(marker) is None, marker
+
+
+@pytest.mark.parametrize("marker", ["[\u0661]", "[\uff11]", "[\u0661\u0662\u0663]", "[\u0967\u0968]"])
+def test_a_non_ascii_marker_is_rejected(marker: str) -> None:
+    cleaned, notes = strip_invalid_citations(f"Light is fast {marker}.", 3)
+
+    assert cleaned == "Light is fast."
+    assert notes
+
+
+# --------------------------------------------------------------------------- #
+# a malformed marker must not survive unvalidated
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    ("marker", "expected"),
+    [
+        ("[1,]", "[1]"),
+        ("[,1]", "[1]"),
+        ("[1;2]", "[1, 2]"),
+        ("[1 2]", "[1, 2]"),
+        ("[1-3]", None),
+        ("[0x1]", None),
+        ("[1.0]", None),
+        ("[1, 5-9]", "[1]"),
+        ("[1, 4]", "[1]"),
+    ],
+)
+def test_a_malformed_marker_is_normalised_or_removed(marker: str, expected: str | None) -> None:
+    """Two contexts were supplied: no shape may carry an index the reader cannot trust."""
+    cleaned, notes = strip_invalid_citations(f"Claim {marker}.", 2)
+
+    assert cleaned == (f"Claim {expected}." if expected else "Claim.")
+    assert notes, f"{marker} changed the answer but emitted no note"
+
+
+def test_a_fabricated_range_inside_a_group_is_dropped() -> None:
+    """``[1, 5-9]`` used to keep the invented range 5-9 verbatim."""
+    cleaned, notes = strip_invalid_citations("Claim [1, 5-9].", 2)
+
+    assert cleaned == "Claim [1]."
+    assert "5-9" not in cleaned
+    assert notes
+
+
+@pytest.mark.parametrize("marker", ["[sic]", "[see note]", "[N/A]"])
+def test_bracketed_prose_is_not_a_citation_and_is_left_alone(marker: str) -> None:
+    answer = f"Claim {marker} here."
+    cleaned, notes = strip_invalid_citations(answer, 2)
+
+    assert cleaned == answer
+    assert notes == []
+
+
+# --------------------------------------------------------------------------- #
+# the retrieval floor is inclusive, in both directions of the boundary
+# --------------------------------------------------------------------------- #
+def test_a_context_exactly_at_the_floor_is_answered_from() -> None:
+    """``retriever.search`` keeps ``score >= min_score``; the guardrail must agree."""
+    at_floor = [_chunk(1, "Barely related text.", score=0.15)]
+
+    cleaned, grounded, notes = enforce("A claim [1].", at_floor, min_score=0.15)
+
+    assert cleaned == "A claim [1]."
+    assert grounded is True
+    assert not any("min_score" in note for note in notes)
+
+
+def test_a_context_below_the_floor_is_still_refused() -> None:
+    below = [_chunk(1, "Barely related text.", score=0.1499)]
+
+    cleaned, grounded, notes = enforce("A claim [1].", below, min_score=0.15)
+
+    assert cleaned == REFUSAL
+    assert grounded is False
+    assert any("min_score" in note for note in notes)
+
+
+# --------------------------------------------------------------------------- #
+# an oversized answer is capped, not passed through
+# --------------------------------------------------------------------------- #
+def test_an_oversized_answer_is_capped_with_a_note(contexts) -> None:
+    """A 200 KB model answer used to be returned unchanged, to be stored and rendered."""
+    huge = ("light propagates " * 12_500) + "in straight lines [1]."
+    assert len(huge) > 200_000
+
+    cleaned, grounded, notes = enforce(huge, contexts)
+
+    assert len(cleaned) <= MAX_ANSWER_CHARS
+    assert any("truncated" in note for note in notes)
+    assert grounded is True
+
+
+def test_a_normal_answer_is_not_truncated(contexts) -> None:
+    answer = "Light travels with a velocity c = 300,000 km./sec [1]."
+
+    cleaned, _, notes = enforce(answer, contexts)
+
+    assert cleaned == answer
+    assert not any("truncated" in note for note in notes)
