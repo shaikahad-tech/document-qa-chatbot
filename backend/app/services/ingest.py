@@ -300,6 +300,14 @@ class Ingestor:
             return existing, False
 
         pages = self._load_pages(path, mime, filename)
+        extracted = sum(len(page.text or "") for page in pages)
+        if extracted > self.settings.max_extracted_chars:
+            # A 10 MB text file is ~60x its bytes once chunked and embedded;
+            # an unbounded document is a memory-exhaustion vector.
+            raise IngestionError(
+                f"The document is too large to index ({extracted:,} characters extracted; "
+                f"the limit is {self.settings.max_extracted_chars:,}). Split it first."
+            )
         try:
             chunks = chunk_pages(
                 pages,
@@ -309,6 +317,11 @@ class Ingestor:
         except Exception as exc:
             logger.exception("failed to chunk %s", filename)
             raise IngestionError("The document could not be split into chunks.") from exc
+        if len(chunks) > self.settings.max_chunks_per_document:
+            raise IngestionError(
+                f"The document produces too many chunks ({len(chunks):,}; the limit is "
+                f"{self.settings.max_chunks_per_document:,}). Split it first."
+            )
         if not chunks:
             raise IngestionError(
                 "The document contains no extractable text, so there is nothing to index. "

@@ -9,7 +9,7 @@ encoded here, and the refusal sentence is imported from
 from __future__ import annotations
 
 from .guardrails import REFUSAL
-from .safety import wrap_context
+from .safety import neutralise_markup, wrap_context
 from .types import RetrievedChunk
 
 __all__ = ["SYSTEM_PROMPT", "build_messages", "build_prompt", "format_contexts"]
@@ -42,9 +42,13 @@ def format_contexts(contexts: list[RetrievedChunk]) -> str:
 
     blocks: list[str] = []
     for index, context in enumerate(contexts, start=1):
-        title = (context.document_title or "Untitled document").strip()
+        # The label is assembled from document-controlled strings (title,
+        # heading), so it is defanged exactly like the body. Escaping only the
+        # body let a two-line text file put a real `</context><system>` into
+        # the prompt through its title.
+        title = neutralise_markup((context.document_title or "Untitled document").strip())
         location = f"p. {context.page}" if context.page else "p. n/a"
-        heading = (context.heading or "").strip()
+        heading = neutralise_markup((context.heading or "").strip())
         label = f"{title}, {location}"
         if heading:
             label = f"{label}, {heading}"

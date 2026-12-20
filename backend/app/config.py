@@ -83,7 +83,9 @@ class Settings:
     db_path: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "docqa.sqlite3")
     upload_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "uploads")
     samples_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "samples")
-    max_upload_mb: int = 20
+    max_upload_mb: int = 10
+    max_chunks_per_document: int = 4000
+    max_extracted_chars: int = 8_000_000
 
     offline_mode: bool = False
     request_timeout: float = 60.0
@@ -120,7 +122,9 @@ class Settings:
             db_path=_resolve(_env_str("DB_PATH", "data/docqa.sqlite3")),
             upload_dir=_resolve(_env_str("UPLOAD_DIR", "data/uploads")),
             samples_dir=_resolve(_env_str("SAMPLES_DIR", "data/samples")),
-            max_upload_mb=_env_int("MAX_UPLOAD_MB", 20),
+            max_upload_mb=_env_int("MAX_UPLOAD_MB", 10),
+            max_chunks_per_document=_env_int("MAX_CHUNKS_PER_DOCUMENT", 4000),
+            max_extracted_chars=_env_int("MAX_EXTRACTED_CHARS", 8_000_000),
             offline_mode=_env_bool("OFFLINE_MODE", False),
             request_timeout=_env_float("REQUEST_TIMEOUT", 60.0),
             embed_batch_size=_env_int("EMBED_BATCH_SIZE", 32),

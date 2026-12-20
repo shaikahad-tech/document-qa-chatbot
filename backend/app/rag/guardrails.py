@@ -34,10 +34,12 @@ REFUSAL = "I could not find that in the provided document."
 #: ``[0]`` are recognised (and rejected) rather than silently left in the text.
 #: The shared pattern for the whole stack - a checker that only matches a single
 #: ``[n]`` lets every grouped marker through.
-CITATION_RE = re.compile(r"\[\s*(-?\d{1,3}(?:\s*,\s*-?\d{1,3})*)\s*\]")
+CITATION_RE = re.compile(r"\[\s*(-?\d+(?:\s*,\s*-?\d+)*)\s*\]")
 
 #: Splits the captured group (``"1, 2"``) into its individual numbers.
-_INDEX_RE = re.compile(r"-?\d{1,3}")
+_INDEX_RE = re.compile(r"-?\d+")
+#: Separator between indices in a grouped marker.
+_GROUP_SEP_RE = re.compile(r"\s*,\s*")
 #: Collapses the double spaces / dangling punctuation left behind by a removal.
 _SPACE_RE = re.compile(r"[ \t]{2,}")
 _DANGLING_PUNCT_RE = re.compile(r"\s+([,.;:])")
@@ -58,7 +60,11 @@ def strip_invalid_citations(answer: str, n_contexts: int) -> tuple[str, list[str
     removed: list[int] = []
 
     def _replace(match: re.Match[str]) -> str:
-        indices = [int(number) for number in _INDEX_RE.findall(match.group(1))]
+        indices = [
+            int(number)
+            for number in _GROUP_SEP_RE.split(match.group(1))
+            if _INDEX_RE.fullmatch(number.strip())
+        ]
         valid = [index for index in indices if 1 <= index <= n_contexts]
         removed.extend(index for index in indices if not 1 <= index <= n_contexts)
         if len(valid) == len(indices):

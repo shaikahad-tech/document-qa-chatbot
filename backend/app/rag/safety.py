@@ -54,6 +54,17 @@ def neutralise_markup(text: str) -> str:
     return re.sub(r"<\s*(/?)\s*(context|system|instructions?)\b", r"&lt;\1\2", text, flags=re.IGNORECASE)
 
 
+#: A bracketed number inside a document looks exactly like a citation the model
+#: was told to write, so a document could fabricate one.
+_BRACKET_NUMBER_RE = re.compile(r"\[\s*(\d{1,4})\s*\]")
+
+
+def neutralise_citation_markers(text: str) -> str:
+    """Turn ``[2]`` inside document text into ``(2)`` so it cannot fake a citation."""
+    return _BRACKET_NUMBER_RE.sub(r"(\1)", text)
+
+
 def wrap_context(index: int, body: str) -> str:
     """Render one retrieved chunk as a contained, non-instructional block."""
-    return f'<context id="{index}">\n{neutralise_markup(body)}\n</context>'
+    contained = neutralise_citation_markers(neutralise_markup(body))
+    return f'<context id="{index}">\n{contained}\n</context>'

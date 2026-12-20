@@ -62,6 +62,32 @@ class UnsupportedDocument(ValueError):
     """Raised when a file's format cannot be read by any loader."""
 
 
+#: A .docx is a zip; the upload cap only sees compressed bytes. A 85 KB file
+#: expanding to 20 MB pinned a worker for 50 s, so the archive is inspected
+#: before python-docx touches it.
+MAX_DOCX_EXPANDED_BYTES = 50 * 1024 * 1024
+MAX_DOCX_RATIO = 100
+
+
+def _check_docx_archive(path: Path) -> None:
+    """Reject a .docx whose archive expands far beyond its size on disk."""
+    import zipfile
+
+    try:
+        with zipfile.ZipFile(path) as archive:
+            sizes = archive.infolist()
+    except (zipfile.BadZipFile, OSError) as exc:
+        raise UnsupportedDocument("The .docx file is not a valid archive.") from exc
+    total = sum(info.file_size for info in sizes)
+    compressed = max(1, sum(info.compress_size for info in sizes))
+    if total > MAX_DOCX_EXPANDED_BYTES or total / compressed > MAX_DOCX_RATIO:
+        raise UnsupportedDocument(
+            "The .docx file expands to "
+            f"{total / (1024 * 1024):.1f} MB from {compressed / 1024:.0f} KB, which is "
+            "not a document this service will parse."
+        )
+
+
 def load_document(path: Path, mime: str | None = None) -> list[Page]:
     """Load ``path`` and return its pages in reading order.
 
@@ -86,6 +112,7 @@ def load_document(path: Path, mime: str | None = None) -> list[Page]:
     if suffix == ".pdf":
         pages = _load_pdf(file_path)
     elif suffix == ".docx":
+        _check_docx_archive(file_path)
         pages = _load_docx(file_path)
     elif suffix in {".html", ".htm"}:
         pages = _load_html(file_path)

@@ -41,6 +41,9 @@ CORS_ORIGINS = [
 
 REQUEST_ID_HEADER = "X-Request-ID"
 
+#: Cap for JSON request bodies (uploads are capped separately).
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+
 MISSING_INDEX_HTML = """<!doctype html>
 <html lang="en">
   <head>
@@ -102,6 +105,26 @@ class RequestContextMiddleware:
                 headers.append((REQUEST_ID_HEADER.lower().encode(), request_id.encode()))
                 message["headers"] = headers
             await send(message)
+
+        # A JSON body has no natural cap; uploads enforce their own. Without
+        # this, a 30 MB POST is read into memory before any handler sees it.
+        if scope.get("path", "").startswith("/api/") and not scope.get(
+            "path", ""
+        ).startswith("/api/documents"):
+            length = dict(scope.get("headers") or []).get(b"content-length", b"")
+            try:
+                declared = int(length or 0)
+            except ValueError:
+                declared = 0
+            if declared > MAX_JSON_BODY_BYTES:
+                response = JSONResponse(
+                    status_code=413,
+                    content=ErrorResponse(
+                        detail="The request body is too large.", code="payload_too_large"
+                    ).model_dump(),
+                )
+                await response(scope, receive, send)
+                return
 
         started = time.perf_counter()
         try:

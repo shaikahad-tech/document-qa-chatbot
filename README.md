@@ -161,7 +161,9 @@ Every setting is an environment variable; see [`.env.example`](.env.example).
 | `ANSWER_CACHE_SIZE` | `128` | Finished answers to keep in the LRU (0 = cache off) |
 | `OFFLINE_MODE` | `false` | Force the local engine, never call the API |
 | `DB_PATH` / `UPLOAD_DIR` / `SAMPLES_DIR` | `data/...` | Storage and bundled-sample locations |
-| `MAX_UPLOAD_MB` | `20` | Upload cap |
+| `MAX_UPLOAD_MB` | `10` | Upload cap |
+| `MAX_CHUNKS_PER_DOCUMENT` | `4000` | Refuse a document that would explode into gigabytes |
+| `MAX_EXTRACTED_CHARS` | `8000000` | Same, measured on extracted text |
 | `REQUEST_TIMEOUT` | `60.0` | Per-call timeout for the provider HTTP clients |
 | `EMBED_BATCH_SIZE` | `32` | Texts per `batchEmbedContents` request |
 | `MAX_QUESTION_CHARS` | `2000` | Longer questions are truncated, not rejected |
@@ -205,6 +207,13 @@ docs/              contracts, architecture, API reference, design decisions
   citation honest, and they are what the test suite runs against — so CI needs no secrets.
 - **Guardrails after generation, not instead of it.** The prompt asks for citations; the
   guardrail layer verifies them. Models drift, prompts get edited; validation does not.
+
+## Security
+
+An adversarial review was run against the running service and every finding that
+could be fixed was fixed: [docs/SECURITY.md](docs/SECURITY.md) records what held up
+(parameterised SQL, path traversal, XXE, error disclosure) and what is knowingly open
+(no auth, document-borne injection is contained but not flagged).
 
 ## Licence
 

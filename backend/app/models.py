@@ -69,7 +69,9 @@ class RetrievalDebug(BaseModel):
 class ChatRequest(BaseModel):
     question: str = Field(..., max_length=4000)
     document_ids: list[str] | None = Field(
-        default=None, description="Restrict retrieval to these documents. None = all."
+        default=None,
+        max_length=50,
+        description="Restrict retrieval to these documents. None = all.",
     )
     conversation_id: str | None = None
     top_k: int | None = Field(default=None, ge=1, le=20)
