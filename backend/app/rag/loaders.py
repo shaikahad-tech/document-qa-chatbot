@@ -13,11 +13,14 @@ chunker never has to know what it is reading. The mapping is:
 
 Loaders never raise for recoverable problems (a page with no extractable
 text yields an empty page, which the chunker skips); they raise
-:class:`UnsupportedDocument` for a format we cannot read at all.
+:class:`UnsupportedDocument` for a format we cannot read at all, which also
+covers a file that is not really text (a BOM-less UTF-16 dump, a binary
+renamed to ``.txt``) because indexing that as mojibake is worse than refusing it.
 """
 
 from __future__ import annotations
 
+import codecs
 import logging
 import re
 from pathlib import Path
@@ -56,6 +59,30 @@ _BLANK_LINE_RE = re.compile(r"\n\s*\n")
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
 _WHITESPACE_RE = re.compile(r"[ \t\u00a0]+")
 _MULTI_NEWLINE_RE = re.compile(r"\n{3,}")
+
+#: Zero-width characters that carry no meaning in running text, so they are
+#: removed outright. ZWJ/ZWNJ are *not* here: they are load-bearing inside
+#: Devanagari and other Indic conjuncts (क्‍ष).
+_INVISIBLE_RE = re.compile("[\u200b\u2060\ufeff\u00ad]")
+#: A string made only of these is empty for indexing purposes.
+_ONLY_INVISIBLE_RE = re.compile(
+    r"[\s\u00ad\u200b-\u200f\u202a-\u202e\u2060\ufeff]*"
+)
+
+#: Byte-order marks, longest first: the UTF-32-LE BOM begins with the UTF-16-LE one.
+_BOMS: tuple[tuple[bytes, str], ...] = (
+    (codecs.BOM_UTF32_LE, "utf-32"),
+    (codecs.BOM_UTF32_BE, "utf-32"),
+    (codecs.BOM_UTF8, "utf-8-sig"),
+    (codecs.BOM_UTF16_LE, "utf-16"),
+    (codecs.BOM_UTF16_BE, "utf-16"),
+)
+#: Share of a file's characters that may be undecodable before it is called binary.
+#: A UTF-8 document with a few stray Latin-1 bytes stays well under this; a UTF-16
+#: file read as UTF-8, or random bytes, lands near 50%.
+MAX_UNDECODABLE_RATIO = 0.10
+#: Too few characters to tell text from noise.
+MIN_SNIFF_CHARS = 16
 
 
 class UnsupportedDocument(ValueError):
@@ -244,7 +271,7 @@ MAX_HTML_TAGS = 200_000
 def _load_html(path: Path) -> list[Page]:
     from bs4 import BeautifulSoup
 
-    raw = path.read_text(encoding="utf-8", errors="replace")
+    raw = _decode_text(path.read_bytes())
     if raw.count("<") > MAX_HTML_TAGS:
         raise UnsupportedDocument(
             f"The HTML file contains more than {MAX_HTML_TAGS:,} tags, which is not "
@@ -320,7 +347,7 @@ def _load_text(path: Path, markdown: bool = False) -> list[Page]:
     first page (a level-2 heading must never stand in for it). Plain text has no
     heading structure at all, so its pages report ``heading=None``.
     """
-    raw = path.read_text(encoding="utf-8", errors="replace")
+    raw = _decode_text(path.read_bytes())
     if markdown:
         raw = _strip_front_matter(raw)
     # Keep the raw block for heading detection: stripping first made an
@@ -389,11 +416,52 @@ def _strip_front_matter(raw: str) -> str:
     return _FRONT_MATTER_RE.sub("", raw, count=1)
 
 
+def _decode_text(raw: bytes) -> str:
+    """Decode ``raw`` as text, honouring a BOM, and refuse what is not text.
+
+    Reading everything as UTF-8 turned a UTF-16 file into a title of interleaved
+    NULs and a binary file into thousands of searchable garbage chunks, so the
+    encoding is taken from the BOM when there is one and the result is sniffed
+    before it reaches the chunker.
+    """
+    for bom, encoding in _BOMS:
+        if raw.startswith(bom):
+            text = raw.decode(encoding, errors="replace")
+            break
+    else:
+        # No BOM: UTF-8, leniently, so one stray Latin-1 byte does not fail a
+        # whole document (``_reject_binary`` catches the genuinely bad cases).
+        text = raw.decode("utf-8", errors="replace")
+    _reject_binary(text)
+    return text
+
+
+def _reject_binary(text: str) -> None:
+    """Raise when ``text`` is mostly undecodable bytes or NULs."""
+    if len(text) < MIN_SNIFF_CHARS:
+        return
+    junk = text.count("\ufffd") + text.count("\x00")
+    if junk / len(text) <= MAX_UNDECODABLE_RATIO:
+        return
+    # No file name here: this message reaches the client, and the name it would
+    # carry is the server-side blob name, not the one the caller uploaded.
+    raise UnsupportedDocument(
+        "The file is not readable as text: "
+        f"{junk * 100 // len(text)}% of its characters are undecodable or NUL. "
+        "Re-save it as UTF-8 (or upload the real PDF/DOCX) and try again."
+    )
+
+
 def _clean_text(text: str) -> str:
     """Normalise whitespace without destroying paragraph structure."""
     if not text:
         return ""
     normalised = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x00", " ")
+    normalised = _INVISIBLE_RE.sub("", normalised)
+    if _ONLY_INVISIBLE_RE.fullmatch(normalised):
+        # A page of zero-width spaces is a page of nothing: it must not become
+        # a retrievable chunk of invisible text.
+        return ""
     normalised = _WHITESPACE_RE.sub(" ", normalised)
     normalised = _MULTI_NEWLINE_RE.sub("\n\n", normalised)
     lines = [line.strip() for line in normalised.split("\n")]

@@ -69,11 +69,46 @@ def test_retrieve_finds_the_relevant_document(tmp_path: Path) -> None:
     assert results[0].document_title == "Biology"
 
 
-def test_scores_are_sorted_descending(tmp_path: Path) -> None:
-    retriever, _store, _ = _build(tmp_path)
-    results = retriever.retrieve("light energy spacetime revenue", top_k=3)
+def test_ranking_is_actually_applied_to_the_results(tmp_path: Path) -> None:
+    """Ordering is by the dense/lexical blend, not by the cosine.
+
+    This replaces ``test_scores_are_sorted_descending``, which asserted that
+    ``score`` is monotone -- an invariant the module docstring explicitly
+    denies, because ordering uses ``rank_score``. It passed on the fixture
+    corpus only because the hashing embedder correlates term overlap with
+    cosine, so it stayed green with the ranking deleted. Here the two signals
+    disagree on purpose: a chunk with a *lower* cosine but a full lexical match
+    must come first, so deleting the blend fails this test.
+    """
+    cosine_leader = _hit("A", "unrelated boilerplate about thermometers", dense=0.90)
+    lexical_leader = _hit("B", "quantum entanglement of photon pairs", dense=0.60, lexical=1.0)
+    store = _StubStore([cosine_leader, lexical_leader], [lexical_leader])
+    retriever = Retriever(
+        embedder=_StubEmbedder(), store=store, settings=_settings(min_score=0.0)
+    )
+
+    results = retriever.retrieve("quantum entanglement", top_k=2)
+
+    assert [result.chunk_id for result in results] == ["B", "A"]
+    ranks = [result.rank_score for result in results]
+    assert ranks == sorted(ranks, reverse=True)
     scores = [result.score for result in results]
-    assert scores == sorted(scores, reverse=True)
+    assert scores != sorted(scores, reverse=True), (
+        "the fixture must disagree: ``score`` is the cosine, not the ordering key"
+    )
+    for result in results:
+        assert result.score == pytest.approx(result.dense_score)
+
+
+def test_rank_score_is_descending_on_a_real_index(tmp_path: Path) -> None:
+    """The same invariant on the fixture corpus, read off the right field."""
+    retriever, _store, _ = _build(tmp_path)
+
+    results = retriever.retrieve("light energy spacetime revenue", top_k=3)
+
+    ranks = [result.rank_score for result in results]
+    assert ranks == sorted(ranks, reverse=True)
+    assert any(result.lexical_score > 0 for result in results)
 
 
 def test_score_is_the_dense_cosine_and_lexical_is_reported_separately(

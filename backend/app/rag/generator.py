@@ -47,6 +47,18 @@ MAX_ATTEMPTS = 3
 BACKOFF_BASE_SECONDS = 0.5
 TEMPERATURE = 0.2
 MAX_OUTPUT_TOKENS = 1024
+#: Ceiling on a provider-supplied ``Retry-After``. The header is honoured (a
+#: 429 asking for 7s used to be re-hit after 0.5s), but never beyond this: one
+#: response must not park a request thread indefinitely.
+RETRY_AFTER_CAP_SECONDS = 10.0
+#: Appended to a unit the word budget had to cut, so the answer says so itself
+#: instead of looking like a sentence that ended there.
+TRUNCATION_MARKER = "\u2026"
+#: ``finishReason`` / ``promptFeedback.blockReason`` values that mean the
+#: provider withheld the answer rather than producing one.
+BLOCKING_FINISH_REASONS: frozenset[str] = frozenset(
+    {"SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"}
+)
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -69,9 +81,11 @@ _PLACEHOLDER_RE = re.compile(r"\bimage\d{2,}\b", re.IGNORECASE)
 #: ``equations (8)`` and ``mc_2`` are references, not values, and must not be
 #: mistaken for the answer to "how much".
 _VALUE_RE = re.compile(r"\d[\d,.]*\d|\b\d\s*[%a-z]{2,}", re.IGNORECASE)
-#: A markdown table's rule row ("| --- | --- |"); together with the row above
-#: it, it is table scaffolding, not content.
-_TABLE_RULE_RE = re.compile(r"^\|[\s:|-]*\|$")
+#: A markdown table's rule row. A rule row is *only* pipes, spaces, colons and
+#: hyphens (at least one hyphen), and the leading pipe is optional: a perfectly
+#: valid table written as ``Plan | Seats`` / ``--- | ---`` has none, and
+#: requiring one let the header row into the candidate pool.
+_TABLE_RULE_RE = re.compile(r"^\|?[\s:|-]*-[\s:|-]*$")
 #: Phrases that mark a question as asking for a quantity, which is when a
 #: number in the sentence is evidence rather than decoration.
 _QUANTITY_PHRASES: tuple[str, ...] = (
@@ -144,6 +158,11 @@ CONTEXT_PRIOR_WEIGHT = 0.10
 #: overlap completely), so any constant either refuses real answers or none.
 #: "Is anything relevant at all" is already the retriever's ``min_score`` job.
 MIN_ANSWER_COVERAGE = 0.50
+#: Content words a question needs before its coverage is evidence. A question
+#: whose only content word is generic ("how is it done?") scores 1.0 against
+#: any sentence containing that word, so a one-term question can never clear
+#: the floor above: nothing about the match would be specific.
+MIN_QUERY_TERMS = 2
 #: Artefacts a question can ask for. A document often names a channel
 #: ("a 24x7 phone line") without ever giving its address, and no amount of
 #: lexical overlap notices: h10 scores 0.539 with 0.80 coverage and is still
@@ -169,11 +188,21 @@ _ANSWER_TYPES: tuple[tuple[re.Pattern[str], re.Pattern[str], str], ...] = (
 
 
 class ProviderError(RuntimeError):
-    """A Gemini call failed. ``status`` is the HTTP status, if there was one."""
+    """A Gemini call failed. ``status`` is the HTTP status, if there was one.
 
-    def __init__(self, message: str, status: int | None = None) -> None:
+    ``retry_after`` carries the response's ``Retry-After`` header (seconds) so
+    the retry loop can wait as long as the provider asked instead of guessing.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        status: int | None = None,
+        retry_after: float | None = None,
+    ) -> None:
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
 
     @property
     def retryable(self) -> bool:
@@ -226,14 +255,20 @@ class ExtractiveGenerator:
 
     def generate(self, question: str, contexts: list[RetrievedChunk]) -> GeneratedAnswer:
         """Return the top supporting sentences, each with its ``[n]`` marker."""
-        text = self._compose(question, contexts)
+        text, truncated = self._compose_flagged(question, contexts)
         usage = self._usage(question, contexts, text)
         self.last_usage = usage
-        return GeneratedAnswer(text=text, usage=usage, model=self.model, degraded=False)
+        return GeneratedAnswer(
+            text=text,
+            usage=usage,
+            model=self.model,
+            degraded=False,
+            truncated=truncated,
+        )
 
     def stream(self, question: str, contexts: list[RetrievedChunk]) -> Iterator[str]:
         """Stream the same answer word by word."""
-        answer = self._compose(question, contexts)
+        answer, _truncated = self._compose_flagged(question, contexts)
         self.last_usage = self._usage(question, contexts, answer)
         for index, word in enumerate(answer.split(" ")):
             yield word if index == 0 else f" {word}"
@@ -262,25 +297,44 @@ class ExtractiveGenerator:
         )
 
     def _compose(self, question: str, contexts: list[RetrievedChunk]) -> str:
-        selected = self._select(question, contexts)
+        """The answer text only (see :meth:`_compose_flagged`)."""
+        return self._compose_flagged(question, contexts)[0]
+
+    def _compose_flagged(
+        self,
+        question: str,
+        contexts: list[RetrievedChunk],
+    ) -> tuple[str, bool]:
+        """Build the answer, plus whether the word budget cut it short."""
+        selected, truncated = self._select_flagged(question, contexts)
         if not selected:
             logger.info("extractive generator found no supporting sentence; refusing")
-            return REFUSAL
+            return REFUSAL, False
 
         answer = "\n".join(f"- [{index}] {sentence}" for index, sentence in selected)
+        if not answer.strip():
+            # An empty answer must never be handed on as if it were grounded.
+            logger.info("extractive generator composed an empty answer; refusing")
+            return REFUSAL, False
         coverage = _coverage(question, " ".join(sentence for _, sentence in selected))
+        if len(_terms(question)) < MIN_QUERY_TERMS:
+            logger.info(
+                "question has fewer than %d content words; refusing instead of guessing",
+                MIN_QUERY_TERMS,
+            )
+            return REFUSAL, False
         if coverage < MIN_ANSWER_COVERAGE:
             logger.info(
                 "answer covers %.2f of the question (< %.2f); refusing",
                 coverage,
                 MIN_ANSWER_COVERAGE,
             )
-            return REFUSAL
+            return REFUSAL, False
         missing = _missing_answer_type(question, answer)
         if missing:
             logger.info("question asks for %s and the context has none; refusing", missing)
-            return REFUSAL
-        return answer
+            return REFUSAL, False
+        return answer, truncated
 
     def _select(
         self,
@@ -288,9 +342,17 @@ class ExtractiveGenerator:
         contexts: list[RetrievedChunk],
     ) -> list[tuple[int, str]]:
         """Score every candidate unit against the question and keep the best few."""
+        return self._select_flagged(question, contexts)[0]
+
+    def _select_flagged(
+        self,
+        question: str,
+        contexts: list[RetrievedChunk],
+    ) -> tuple[list[tuple[int, str]], bool]:
+        """As :meth:`_select`, also reporting whether the budget cut a unit."""
         query_terms = _terms(question)
         if not query_terms or not contexts:
-            return []
+            return [], False
 
         candidates: list[tuple[int, int, str, set[str]]] = []
         for context_index, context in enumerate(contexts, start=1):
@@ -308,7 +370,7 @@ class ExtractiveGenerator:
                 if terms:
                     candidates.append((context_index, position, sentence, terms))
         if not candidates:
-            return []
+            return [], False
 
         idf = _idf(query_terms, [terms for _, _, _, terms in candidates])
         total_idf = sum(idf.values()) or 1.0
@@ -329,7 +391,7 @@ class ExtractiveGenerator:
             score += CONTEXT_PRIOR_WEIGHT * (contexts[context_index - 1].score / best_context)
             scored.append((score, context_index, position, sentence))
         if not scored:
-            return []
+            return [], False
 
         # Greedy: always take the best remaining sentence, charging every extra
         # sentence from a context already used. The word budget is spent here
@@ -338,6 +400,7 @@ class ExtractiveGenerator:
         picked: list[tuple[float, int, int, str]] = []
         used: dict[int, int] = {}
         budget = self.max_words
+        truncated = False
         while scored and len(picked) < self.max_sentences:
             scored.sort(
                 key=lambda item: (
@@ -348,14 +411,23 @@ class ExtractiveGenerator:
             )
             best = scored.pop(0)
             length = len(best[3].split())
-            if picked and length > budget:
-                continue
+            if length > budget:
+                if picked or budget < 1:
+                    # No room left: a later, shorter sentence may still fit.
+                    continue
+                # The first pick is exempt from nothing: one 5,000-word
+                # sentence used to be served whole against a 180-word budget
+                # (an OCR'd page or a table flattened without terminators
+                # produces exactly that). Cut it on a word boundary and say so.
+                best = (best[0], best[1], best[2], _truncate_words(best[3], budget))
+                length = len(best[3].split())
+                truncated = True
             picked.append(best)
             budget -= length
             used[best[1]] = used.get(best[1], 0) + 1
 
         picked.sort(key=lambda item: (item[1], item[2]))
-        return _drop_repeats([(item[1], item[3]) for item in picked])
+        return _drop_repeats([(item[1], item[3]) for item in picked]), truncated
 
 
 def _sentences(text: str) -> list[str]:
@@ -415,12 +487,32 @@ def _asks_for_quantity(question: str) -> bool:
     return bool(_terms(question) & _VALUE_NOUNS)
 
 
+def _truncate_words(text: str, max_words: int) -> str:
+    """Cut ``text`` to ``max_words`` words on a word boundary, marking the cut.
+
+    A hard budget with no truncation is not a budget: the first pick was
+    exempt, so a 5,000-word unit produced a 30 KB "grounded" answer against
+    ``max_words=180``. The ellipsis is what tells the reader (and the caller)
+    that the sentence continues past what is quoted.
+    """
+    words = (text or "").split()
+    limit = max(1, int(max_words))
+    if len(words) <= limit:
+        return text
+    return " ".join(words[:limit]) + TRUNCATION_MARKER
+
+
 def _is_table_scaffolding(units: list[str], position: int) -> bool:
     """True for a table's rule row and for the header row that precedes it.
 
     Column labels ("| Plan | Seats included | ... |") match a question about a
     plan better than the row holding the numbers does, so a header left in the
     candidate pool wins the contest and answers with a list of column names.
+
+    Both shapes are recognised whether or not the row starts with a pipe: the
+    previous rule required ``^\\|...\\|$``, so a table written as
+    ``Plan | Seats | Quota`` / ``--- | --- | ---`` had neither a rule row nor a
+    header, and the column labels were served as the answer.
     """
     if _TABLE_RULE_RE.match(units[position]):
         return True
@@ -512,7 +604,15 @@ class GeminiGenerator:
         self._client = client
         self._owns_client = client is None
         self._fallback: Generator = fallback or ExtractiveGenerator()
+        #: True only for the call in flight: reset at the top of ``generate``
+        #: and ``stream`` so one transient failure cannot taint every later
+        #: answer (the pipeline reads this attribute, not the per-answer flag).
         self.degraded = False
+        #: True when the answer handed back is incomplete (MAX_TOKENS, a stream
+        #: that dropped mid-answer, a word budget that cut a sentence).
+        self.truncated = False
+        #: The provider's ``finishReason`` / ``promptFeedback.blockReason``.
+        self.finish_reason = ""
         self.last_usage = Usage(model=model)
 
     @property
@@ -523,6 +623,9 @@ class GeminiGenerator:
     # -- public API -------------------------------------------------------- #
     def generate(self, question: str, contexts: list[RetrievedChunk]) -> GeneratedAnswer:
         """Non-streaming completion."""
+        self.degraded = False
+        self.truncated = False
+        self.finish_reason = ""
         if not self.enabled:
             logger.debug("no Gemini API key; using the extractive generator")
             return self._delegate(question, contexts, reason="no API key")
@@ -530,21 +633,64 @@ class GeminiGenerator:
         body = self._body(build_messages(question, contexts))
         try:
             payload = self._post(body)
+            # Parsed inside the ``try``: a non-numeric ``usageMetadata``
+            # (``promptTokenCount: "n/a"``) used to escape as a ValueError from
+            # a call that must never raise on a provider error.
+            usage = _extract_usage(payload, self.model)
         except ProviderError as exc:
             return self._delegate(question, contexts, reason=f"{type(exc).__name__}: {exc}")
         except Exception as exc:
             return self._delegate(question, contexts, reason=f"{type(exc).__name__}: {exc}")
 
+        finish_reason = _finish_reason(payload)
+        if _is_blocked(finish_reason, payload):
+            # The provider withheld the answer. Return the refusal rather than
+            # whatever fragment came with the block.
+            self.finish_reason = finish_reason
+            self.last_usage = usage
+            logger.warning(
+                "Gemini withheld the answer (finishReason/blockReason=%s); refusing",
+                finish_reason or "unknown",
+            )
+            return GeneratedAnswer(
+                text=REFUSAL,
+                usage=usage,
+                model=self.model,
+                degraded=False,
+                finish_reason=finish_reason,
+            )
+
         text = _extract_text(payload)
         if not text.strip():
-            return self._delegate(question, contexts, reason="empty completion")
+            return self._delegate(
+                question,
+                contexts,
+                reason=f"empty completion (finishReason={finish_reason or 'none'})",
+            )
 
-        usage = _extract_usage(payload, self.model)
+        truncated = finish_reason == "MAX_TOKENS"
+        self.truncated = truncated
+        self.finish_reason = finish_reason
         self.last_usage = usage
-        return GeneratedAnswer(text=text, usage=usage, model=self.model, degraded=False)
+        if truncated:
+            logger.warning(
+                "Gemini stopped at maxOutputTokens=%d; the answer is truncated",
+                MAX_OUTPUT_TOKENS,
+            )
+        return GeneratedAnswer(
+            text=text,
+            usage=usage,
+            model=self.model,
+            degraded=False,
+            truncated=truncated,
+            finish_reason=finish_reason,
+        )
 
     def stream(self, question: str, contexts: list[RetrievedChunk]) -> Iterator[str]:
         """Stream answer deltas. Falls back to extraction on provider failure."""
+        self.degraded = False
+        self.truncated = False
+        self.finish_reason = ""
         if not self.enabled:
             yield from self._fallback.stream(question, contexts)
             return
@@ -567,28 +713,39 @@ class GeminiGenerator:
                     if status != 200:
                         response.read()
                         raise ProviderError(
-                            f"streamGenerateContent returned HTTP {status}", status=status
+                            f"streamGenerateContent returned HTTP {status}",
+                            status=status,
+                            retry_after=_retry_after(response),
                         )
                     for payload in _iter_sse(response.iter_lines()):
                         usage = _extract_usage(payload, self.model, allow_empty=True)
                         if usage is not None:
                             self.last_usage = usage
+                        finish_reason = _finish_reason(payload)
+                        if finish_reason:
+                            self.finish_reason = finish_reason
                         text = _extract_text(payload)
                         if text:
                             yielded_any = True
                             yield text
-                return
+                break
             except Exception as exc:
                 retryable = not isinstance(exc, ProviderError) or exc.retryable
                 if yielded_any:
+                    # The connection died mid-answer: what the caller already
+                    # has is a fragment, and it used to be handed on as a
+                    # complete, grounded answer. Flag it instead.
                     logger.warning(
-                        "streaming failed after partial output (%s: %s); stopping",
+                        "streaming failed after partial output (%s: %s); "
+                        "flagging the answer as truncated",
                         type(exc).__name__,
                         exc,
                     )
+                    self.degraded = True
+                    self.truncated = True
                     return
                 if retryable and attempt + 1 < self.max_attempts:
-                    delay = BACKOFF_BASE_SECONDS * (2**attempt)
+                    delay = _retry_delay(attempt, getattr(exc, "retry_after", None))
                     logger.warning(
                         "stream request failed (%s), retrying in %.1fs (attempt %d/%d)",
                         exc,
@@ -605,18 +762,39 @@ class GeminiGenerator:
                 )
                 break
 
-        self.degraded = True
-        yield from self._fallback.stream(question, contexts)
+        if self.finish_reason == "MAX_TOKENS":
+            self.truncated = True
+            logger.warning(
+                "Gemini stream stopped at maxOutputTokens=%d; the answer is truncated",
+                MAX_OUTPUT_TOKENS,
+            )
+
+        if not yielded_any:
+            # Nothing usable arrived: only comments, an empty body, ``[DONE]``,
+            # frames without ``parts``, a SAFETY block, or every frame dropped.
+            # An empty answer is a failure, not a healthy one.
+            logger.warning("stream produced no text; degrading to the extractive generator")
+            self.degraded = True
+            yield from self._fallback.stream(question, contexts)
 
     def close(self) -> None:
-        """Close the httpx client if we created it."""
+        """Close the httpx client -- but only one this generator created.
+
+        ``close()`` used to null ``_client`` while leaving ``_owns_client``
+        False, so the next call built a brand-new real ``httpx.Client`` and an
+        injected client (a MockTransport in tests, a pooled client in
+        production) was silently lost. A client that was injected belongs to
+        the caller: it is neither closed nor forgotten here.
+        """
         client = self._client
+        if client is None or not self._owns_client:
+            return
         self._client = None
-        if client is not None and self._owns_client:
-            try:
-                client.close()
-            except Exception as exc:
-                logger.debug("error closing generator client: %s", exc)
+        self._owns_client = False
+        try:
+            client.close()
+        except Exception as exc:
+            logger.debug("error closing generator client: %s", exc)
 
     # -- internals --------------------------------------------------------- #
     def _delegate(
@@ -640,6 +818,7 @@ class GeminiGenerator:
             ),
             model=fallback.model,
             degraded=True,
+            truncated=bool(getattr(fallback, "truncated", False)),
         )
 
     def _headers(self) -> dict[str, str]:
@@ -694,7 +873,7 @@ class GeminiGenerator:
             except Exception as exc:
                 last_error = f"transport error: {exc}"
                 if attempt + 1 < self.max_attempts:
-                    time.sleep(BACKOFF_BASE_SECONDS * (2**attempt))
+                    time.sleep(_retry_delay(attempt))
                     continue
                 raise ProviderError(last_error) from exc
 
@@ -707,7 +886,7 @@ class GeminiGenerator:
 
             last_error = f"HTTP {status}: {_truncate(getattr(response, 'text', ''))}"
             if status in RETRYABLE_STATUS and attempt + 1 < self.max_attempts:
-                delay = BACKOFF_BASE_SECONDS * (2**attempt)
+                delay = _retry_delay(attempt, _retry_after(response))
                 logger.warning(
                     "generateContent failed with %s, retrying in %.1fs (attempt %d/%d)",
                     status,
@@ -717,7 +896,7 @@ class GeminiGenerator:
                 )
                 time.sleep(delay)
                 continue
-            raise ProviderError(last_error, status=status)
+            raise ProviderError(last_error, status=status, retry_after=_retry_after(response))
 
         raise ProviderError(last_error)
 
@@ -761,26 +940,133 @@ def _extract_text(payload: dict[str, Any]) -> str:
     return "".join(pieces)
 
 
+def _to_int(value: Any) -> int:
+    """Coerce a provider token count to an int, ``0`` on anything unusable.
+
+    ``int()`` alone both crashed and lied: ``int("n/a")`` raised a ValueError
+    out of ``generate()`` (which must never raise on a provider error), and
+    ``int("3.7")`` raised too. A missing or junk count is reported as 0.
+    """
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if value == value and abs(value) != float("inf") else 0
+    if isinstance(value, str):
+        try:
+            return int(float(value.strip()))
+        except (TypeError, ValueError):
+            return 0
+    return 0
+
+
+def _prompt_token_details(metadata: dict[str, Any]) -> dict[str, int]:
+    """Per-modality prompt split from ``promptTokensDetails``."""
+    details: dict[str, int] = {}
+    raw = metadata.get("promptTokensDetails")
+    if not isinstance(raw, list):
+        return details
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        modality = entry.get("modality")
+        key = str(modality).strip().upper() if modality else "TEXT"
+        if not key:
+            continue
+        details[key] = details.get(key, 0) + _to_int(entry.get("tokenCount"))
+    return details
+
+
 def _extract_usage(
     payload: dict[str, Any],
     model: str,
     allow_empty: bool = False,
 ) -> Usage | None:
-    """Parse ``usageMetadata`` into a :class:`Usage`."""
+    """Parse ``usageMetadata`` into a :class:`Usage`.
+
+    Everything the provider reports is kept, not just the three headline
+    counts: cached prompt tokens and thinking tokens are billed (one cheaper,
+    one as output) and were being dropped, so a response billed as 100 prompt
+    (60 cached) + 10 candidates + 40 thoughts was reported as 110 tokens.
+    """
     metadata = payload.get("usageMetadata") if isinstance(payload, dict) else None
     if not isinstance(metadata, dict):
         return None if allow_empty else Usage(model=model)
-    prompt_tokens = int(metadata.get("promptTokenCount") or 0)
-    completion_tokens = int(metadata.get("candidatesTokenCount") or 0)
-    total_tokens = int(metadata.get("totalTokenCount") or 0) or (
-        prompt_tokens + completion_tokens
+    prompt_tokens = _to_int(metadata.get("promptTokenCount"))
+    completion_tokens = _to_int(metadata.get("candidatesTokenCount"))
+    reasoning_tokens = _to_int(metadata.get("thoughtsTokenCount"))
+    cached_tokens = _to_int(metadata.get("cachedContentTokenCount"))
+    total_tokens = _to_int(metadata.get("totalTokenCount")) or (
+        prompt_tokens + completion_tokens + reasoning_tokens
     )
     return Usage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         total_tokens=total_tokens,
         model=model,
+        cached_tokens=cached_tokens,
+        reasoning_tokens=reasoning_tokens,
+        prompt_tokens_details=_prompt_token_details(metadata),
     )
+
+
+def _finish_reason(payload: dict[str, Any]) -> str:
+    """The provider's own verdict on why generation stopped (``""`` if none)."""
+    if not isinstance(payload, dict):
+        return ""
+    candidates = payload.get("candidates")
+    if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
+        reason = candidates[0].get("finishReason")
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip().upper()
+    feedback = payload.get("promptFeedback")
+    if isinstance(feedback, dict):
+        reason = feedback.get("blockReason")
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip().upper()
+    return ""
+
+
+def _is_blocked(finish_reason: str, payload: dict[str, Any]) -> bool:
+    """True when the provider withheld the answer instead of producing one."""
+    if finish_reason in BLOCKING_FINISH_REASONS:
+        return True
+    feedback = payload.get("promptFeedback") if isinstance(payload, dict) else None
+    if isinstance(feedback, dict):
+        reason = feedback.get("blockReason")
+        if isinstance(reason, str) and reason.strip():
+            return True
+    return False
+
+
+def _retry_after(response: Any) -> float | None:
+    """The ``Retry-After`` delay in seconds, or None (HTTP-dates are ignored)."""
+    try:
+        headers = getattr(response, "headers", None)
+        raw = headers.get("retry-after") if headers is not None else None
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds > 0 else None
+
+
+def _retry_delay(attempt: int, retry_after: float | None = None) -> float:
+    """Backoff for ``attempt``, never shorter than the provider asked for.
+
+    A ``retry-after: 7`` response used to be retried after 0.5s, which re-hit a
+    rate-limited key immediately and then degraded. The header is honoured, up
+    to :data:`RETRY_AFTER_CAP_SECONDS`.
+    """
+    delay = BACKOFF_BASE_SECONDS * (2**attempt)
+    if retry_after and retry_after > 0:
+        delay = max(delay, min(float(retry_after), RETRY_AFTER_CAP_SECONDS))
+    return delay
 
 
 def _iter_sse(lines: Any) -> Iterator[dict[str, Any]]:

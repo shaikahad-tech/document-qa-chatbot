@@ -14,6 +14,7 @@ import logging
 import mimetypes
 import re
 import sqlite3
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,21 @@ _MIME_BY_SUFFIX = {
     ".htm": "text/html",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
 }
+
+#: MIME types a client may legitimately send for a given suffix. A client value
+#: outside this set contradicts the (already validated) suffix and is ignored.
+_MIME_ALIASES = {
+    ".pdf": {"application/pdf"},
+    ".txt": {"text/plain"},
+    ".md": {"text/markdown", "text/x-markdown"},
+    ".markdown": {"text/markdown", "text/x-markdown"},
+    ".html": {"text/html", "application/xhtml+xml"},
+    ".htm": {"text/html", "application/xhtml+xml"},
+    ".docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+}
+
+#: Uploads younger than this are assumed to belong to an ingest still in flight.
+ORPHAN_GRACE_SECONDS = 300.0
 
 #: Longest title/description we derive from a document.
 _MAX_LABEL = 200
@@ -62,13 +78,46 @@ def supported_extensions() -> frozenset[str]:
 
 
 def _guess_mime(filename: str, mime: str | None) -> str:
-    if mime:
-        return mime
+    """The MIME type we record: the suffix decides, the client only confirms.
+
+    The suffix has already been validated against the allowlist, so it is the
+    trustworthy signal; ``file.content_type`` is whatever the browser felt like
+    sending (``text/plain`` for a ``.md``, ``application/pdf`` for a ``.txt``).
+    The client's value is kept only when it agrees with the suffix, so a
+    ``charset`` parameter it carries survives.
+    """
     suffix = Path(filename).suffix.lower()
-    if suffix in _MIME_BY_SUFFIX:
-        return _MIME_BY_SUFFIX[suffix]
-    guessed, _ = mimetypes.guess_type(filename)
-    return guessed or "application/octet-stream"
+    canonical = _MIME_BY_SUFFIX.get(suffix)
+    if canonical is None:
+        # A suffix we do not know: the client is the only signal there is.
+        if mime and mime.strip():
+            return mime.strip()
+        guessed, _ = mimetypes.guess_type(filename)
+        return guessed or "application/octet-stream"
+    if mime and mime.split(";", 1)[0].strip().lower() in _MIME_ALIASES[suffix]:
+        return mime.strip()
+    return canonical
+
+
+def _clip_label(text: str) -> str:
+    """Trim a title to ``_MAX_LABEL`` characters without cutting a word in half."""
+    text = " ".join(text.split())
+    if len(text) <= _MAX_LABEL:
+        return text
+    head = text[: _MAX_LABEL - 1]
+    if " " in head:
+        head = head.rsplit(" ", 1)[0]
+    return head.rstrip(" ,;:-") + "\u2026"
+
+
+def _duplicate_view(existing: dict[str, Any], filename: str, mime: str) -> dict[str, Any]:
+    """The existing row, described in terms of *this* request.
+
+    Dedupe is by content, so the row belongs to whoever uploaded those bytes
+    first. The caller is shown its own filename and MIME (what it just sent)
+    plus ``duplicate: True``, so it can tell that nothing new was indexed.
+    """
+    return {**existing, "filename": filename, "mime": mime, "duplicate": True}
 
 
 def _first_line(pages: list[Page]) -> str | None:
@@ -112,16 +161,16 @@ def derive_title(filename: str, pages: list[Page]) -> str:
     """
     for page in pages:
         if page.heading and page.heading.strip():
-            return page.heading.strip()[:_MAX_LABEL]
+            return _clip_label(page.heading.strip())
     candidates = _title_candidates(pages)
     if candidates:
-        return candidates[0][:_MAX_LABEL]
+        return _clip_label(candidates[0])
     first_line = _first_line(pages)
     if first_line:
-        return first_line[:_MAX_LABEL]
+        return _clip_label(first_line)
     stem = Path(filename).stem
     pretty = stem.replace("_", " ").replace("-", " ").strip()
-    return (pretty.title() or stem or filename)[:_MAX_LABEL]
+    return _clip_label(pretty.title() or stem or filename)
 
 
 def describe(pages: list[Page]) -> str:
@@ -164,12 +213,18 @@ class Ingestor:
             raise IngestionError("The file could not be found on the server.")
         name = Path(filename or path.name).name
         self._check_extension(name)
+        # The sample and CLI paths go through here, so the upload cap has to be
+        # applied here too: ``ingest_bytes`` alone left them unbounded. Checked
+        # before the read, so an oversized file is never pulled into memory.
         try:
+            self._check_size(path.stat().st_size)
             data = path.read_bytes()
         except OSError as exc:
+            logger.warning("could not read %s: %s", name, exc)
             raise IngestionError("The file could not be read.") from exc
         if not data:
             raise IngestionError("The file is empty.")
+        self._check_size(len(data))  # the file may have grown since the stat
         document, _created = self._ingest(
             data=data, path=path, filename=name, mime=_guess_mime(name, mime),
             source=source, title=title,
@@ -192,12 +247,13 @@ class Ingestor:
             raise IngestionError("The uploaded file is empty.")
         self._check_size(len(data))
 
+        document_mime = _guess_mime(name, mime)
         sha256 = hashlib.sha256(data).hexdigest()
         existing = self.store.get_document_by_sha256(sha256)
         if existing is not None:
             # Nothing is written: a duplicate upload leaves no bytes behind.
             logger.info("duplicate upload for %s (sha256=%s)", name, sha256[:12])
-            return existing
+            return _duplicate_view(existing, name, document_mime)
 
         upload_dir = Path(self.settings.upload_dir)
         upload_dir.mkdir(parents=True, exist_ok=True)
@@ -205,12 +261,14 @@ class Ingestor:
         try:
             target.write_bytes(data)
         except OSError as exc:
-            logger.exception("failed to persist upload %s", name)
+            # A read-only or full upload directory is an environment problem,
+            # not a stack-worthy one, and the client can retry into it forever.
+            logger.warning("could not store upload %s: %s", name, exc)
             raise IngestionError("The file could not be stored on the server.") from exc
 
         try:
             document, created = self._ingest(
-                data=data, path=target, filename=name, mime=_guess_mime(name, mime),
+                data=data, path=target, filename=name, mime=document_mime,
                 source=source, title=None, stored_path=target,
             )
         except BaseException:
@@ -275,7 +333,86 @@ class Ingestor:
             title=self._preview(match)[0],
         )
 
+    def sweep_orphaned_uploads(
+        self,
+        max_age_seconds: float = ORPHAN_GRACE_SECONDS,
+        *,
+        now: float | None = None,
+    ) -> int:
+        """Delete upload blobs that no ``documents`` row refers to.
+
+        A crash between writing the upload and inserting its document row (a
+        ``kill -9``, an OOM kill) leaves the file behind with nothing to own it,
+        and nothing else ever reclaims it. The application should call this once
+        at startup, before it serves requests.
+
+        Only files older than ``max_age_seconds`` are removed, so an ingest that
+        is running right now is never touched. Returns the number of files
+        removed; ``0`` also means the sweep declined to run because it could not
+        read the list of live uploads (never delete on a guess).
+        """
+        directory = Path(self.settings.upload_dir)
+        if not directory.is_dir():
+            return 0
+        referenced = self._referenced_stored_paths()
+        if referenced is None:
+            logger.warning("skipping the orphaned-upload sweep: stored paths unreadable")
+            return 0
+
+        deadline = (time.time() if now is None else now) - max_age_seconds
+        removed = 0
+        for entry in sorted(directory.iterdir()):
+            try:
+                if entry.is_symlink() or not entry.is_file():
+                    continue
+                if entry.resolve() in referenced:
+                    continue
+                if entry.stat().st_mtime > deadline:
+                    continue
+                entry.unlink()
+            except OSError as exc:
+                logger.warning("could not sweep %s: %s", entry.name, exc)
+                continue
+            removed += 1
+        if removed:
+            logger.info("swept %d orphaned upload(s) from %s", removed, directory)
+        return removed
+
     # -- internals -------------------------------------------------------- #
+    def _referenced_stored_paths(self) -> set[Path] | None:
+        """Resolved paths named by ``documents.stored_path``, or ``None`` if unknown.
+
+        Read-only: the store owns the schema and its connection, and a startup
+        sweep must never be able to write to the database.
+        """
+        db_path = Path(self.settings.db_path)
+        if not db_path.is_file():
+            return None
+        try:
+            connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        except sqlite3.Error as exc:
+            logger.warning("could not open the database for the sweep: %s", exc)
+            return None
+        try:
+            rows = connection.execute(
+                "SELECT stored_path FROM documents WHERE stored_path IS NOT NULL"
+            ).fetchall()
+        except sqlite3.Error as exc:
+            logger.warning("could not read stored paths for the sweep: %s", exc)
+            return None
+        finally:
+            connection.close()
+
+        paths: set[Path] = set()
+        for (stored,) in rows:
+            if not stored:
+                continue
+            try:
+                paths.add(Path(stored).resolve())
+            except OSError:  # pragma: no cover - defensive
+                continue
+        return paths
+
     def _ingest(
         self,
         *,
@@ -297,7 +434,7 @@ class Ingestor:
         existing = self.store.get_document_by_sha256(sha256)
         if existing is not None:
             logger.info("duplicate upload for %s (sha256=%s)", filename, sha256[:12])
-            return existing, False
+            return _duplicate_view(existing, filename, mime), False
 
         pages = self._load_pages(path, mime, filename)
         extracted = sum(len(page.text or "") for page in pages)
@@ -315,7 +452,7 @@ class Ingestor:
                 overlap_words=int(self.settings.chunk_overlap_words),
             )
         except Exception as exc:
-            logger.exception("failed to chunk %s", filename)
+            logger.warning("could not chunk %s: %s", filename, exc)
             raise IngestionError("The document could not be split into chunks.") from exc
         if len(chunks) > self.settings.max_chunks_per_document:
             raise IngestionError(
@@ -352,12 +489,14 @@ class Ingestor:
             if existing is None:  # pragma: no cover - the index says it exists
                 raise
             logger.info("concurrent duplicate upload for %s (sha256=%s)", filename, sha256[:12])
-            return existing, False
+            return _duplicate_view(existing, filename, mime), False
         logger.info(
             "ingested %s (%s pages, %s chunks, source=%s)",
             filename, len(pages), len(chunks), source,
         )
-        return self.store.get_document(document_id) or {"id": document_id, **meta}, True
+        stored = self.store.get_document(document_id)
+        row = {**stored, "duplicate": False} if stored else {"id": document_id, **meta}
+        return row, True
 
     def _stored_path(self, path: Path) -> Path | None:
         """``path`` if it is a file this module wrote into ``upload_dir``, else None."""
@@ -383,9 +522,12 @@ class Ingestor:
         try:
             return load_document(path, mime)
         except UnsupportedDocument as exc:
+            # A file we will not read is the client's mistake: one WARNING line
+            # with the reason, no stack, so a flood cannot fill the log disk.
+            logger.warning("rejected %s: %s", filename, exc)
             raise IngestionError(str(exc) or "Unsupported document type.") from exc
         except Exception as exc:
-            logger.exception("failed to load %s", filename)
+            logger.warning("could not parse %s: %s: %s", filename, type(exc).__name__, exc)
             raise IngestionError("The document could not be parsed.") from exc
 
     def _embed(self, texts: list[str]) -> list[list[float]]:

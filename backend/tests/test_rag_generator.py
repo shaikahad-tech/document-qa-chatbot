@@ -21,11 +21,14 @@ from app.rag.chunker import estimate_tokens
 from app.rag.generator import (
     MAX_ANSWER_SENTENCES,
     MIN_ANSWER_COVERAGE,
+    TRUNCATION_MARKER,
     ExtractiveGenerator,
+    GeminiGenerator,
     _coverage,
+    _is_table_scaffolding,
     _sentences,
 )
-from app.rag.guardrails import MAX_ANSWER_CHARS, REFUSAL, enforce
+from app.rag.guardrails import REFUSAL
 from app.rag.prompt import build_prompt
 from app.rag.types import RetrievedChunk
 
@@ -371,21 +374,168 @@ def test_an_out_of_scope_question_is_refused_even_when_a_word_coincides() -> Non
 
 
 # --------------------------------------------------------------------------- #
-# 9. a runaway answer reaches the guardrail and is capped there
+# 5. the word budget is a budget (audit §10 / §4 of the generator findings)
 # --------------------------------------------------------------------------- #
-def test_a_runaway_extractive_answer_is_capped_by_the_guardrail() -> None:
-    """A single 5,003-word "sentence" used to be served whole and marked grounded.
+def test_one_long_sentence_is_truncated_to_the_word_budget() -> None:
+    """A 5,000-word sentence used to be served whole against ``max_words=180``.
 
-    ``enforce`` is the last line before the answer is stored and rendered, so it
-    is where an oversized answer has to stop - whatever produced it.
+    ``if picked and length > budget`` exempted the *first* pick and nothing
+    truncated afterwards, so an OCR'd page or a table flattened without
+    sentence terminators produced a 30 KB "grounded" answer.
     """
-    contexts = [_context(" ".join(["light"] * 5000) + " propagates.", 0.9)]
+    big = " ".join(["light"] * 5000) + " propagates."
+    contexts = [_context(big)]
 
-    answer = ExtractiveGenerator().generate("How is light propagated?", contexts)
-    assert len(answer.text) > MAX_ANSWER_CHARS
+    answer = ExtractiveGenerator(max_words=180).generate("How is light propagated?", contexts)
 
-    cleaned, grounded, notes = enforce(answer.text, contexts)
+    assert answer.text != REFUSAL
+    # "- [1] " is the marker; the sentence itself must fit the budget
+    assert len(answer.text.split()) <= 180 + 2
+    assert len(answer.text) < 2_000
+    assert answer.truncated is True
+    assert answer.text.rstrip().endswith(TRUNCATION_MARKER)
 
-    assert len(cleaned) <= MAX_ANSWER_CHARS
-    assert any("truncated" in note for note in notes)
-    assert grounded is True
+
+def test_a_short_answer_is_not_marked_truncated() -> None:
+    answer = ExtractiveGenerator().generate("What is the velocity of light?", [_context(LIGHT_TEXT)])
+
+    assert answer.text != REFUSAL
+    assert answer.truncated is False
+    assert TRUNCATION_MARKER not in answer.text
+
+
+def test_the_truncation_happens_on_a_word_boundary() -> None:
+    big = " ".join(["light"] + [f"w{index}" for index in range(399)])
+    contexts = [_context(f"{big} propagates.")]
+
+    answer = ExtractiveGenerator(max_words=40).generate("How is light propagated?", contexts)
+
+    assert answer.text != REFUSAL
+    quoted = answer.text.split("] ", 1)[1]
+    words = quoted.split()
+    assert len(words) == 40
+    assert words[0] == "light"
+    # whole words only: the cut word is the 40th, marked, never a fragment
+    assert words[-1] == f"w38{TRUNCATION_MARKER}"
+
+
+def test_the_gemini_fallback_respects_the_word_budget() -> None:
+    """The offline fallback is the same generator, so the budget applies there too."""
+    big = " ".join(["light"] * 5000) + " propagates."
+    generator = GeminiGenerator(api_key=None)
+
+    answer = generator.generate("How is light propagated?", [_context(big)])
+
+    assert answer.degraded is True
+    assert len(answer.text.split()) <= 180 + 2
+    assert answer.truncated is True
+
+
+# --------------------------------------------------------------------------- #
+# 6. a pipe table's header row without leading pipes (audit §12)
+# --------------------------------------------------------------------------- #
+PIPE_FREE_TABLE = (
+    "Plan | Seats included | Quota\n"
+    "--- | --- | ---\n"
+    "Starter | 5 | 2 million events\n"
+    "Growth | 25 | 25 million events\n"
+)
+
+
+def test_a_header_row_without_leading_pipes_is_not_an_answer() -> None:
+    """``_is_table_scaffolding`` only matched ``^\\|...\\|$``, so this header won."""
+    generator = ExtractiveGenerator()
+    contexts = [_context(PIPE_FREE_TABLE)]
+
+    selected = generator._select("How many seats does the Growth plan include?", contexts)
+    text = " ".join(sentence for _, sentence in selected)
+
+    assert "Seats included" not in text
+    assert "Quota" not in text
+    assert "Growth | 25" in text
+
+
+def test_the_pipe_free_table_header_never_reaches_the_answer() -> None:
+    answer = ExtractiveGenerator().generate(
+        "What is the Growth plan quota in million events?", [_context(PIPE_FREE_TABLE)]
+    )
+
+    assert answer.text != REFUSAL
+    assert "Seats included" not in answer.text
+    assert "25 million events" in answer.text
+
+
+def test_table_scaffolding_is_recognised_with_or_without_leading_pipes() -> None:
+    rule = "--- | --- | ---"
+    piped_rule = "| --- | --- |"
+    header = "Plan | Seats included | Quota"
+
+    assert _is_table_scaffolding([rule], 0) is True
+    assert _is_table_scaffolding([piped_rule], 0) is True
+    assert _is_table_scaffolding([header, rule], 0) is True
+    assert _is_table_scaffolding([f"| {header} |", piped_rule], 0) is True
+    # prose is not scaffolding, however many hyphens it has
+    assert _is_table_scaffolding([header], 0) is False
+    assert _is_table_scaffolding(["A well-known 24x7 phone line"], 0) is False
+    assert _is_table_scaffolding(["Seats included - see above"], 0) is False
+
+
+# --------------------------------------------------------------------------- #
+# 7. an empty question / answer can never be a grounded answer (audit §10)
+# --------------------------------------------------------------------------- #
+def test_coverage_of_an_empty_question_or_answer_is_zero() -> None:
+    assert _coverage("", "") == 0.0
+    assert _coverage("", "light is fast") == 0.0
+    assert _coverage("how fast is light", "") == 0.0
+    assert _coverage("???", "") == 0.0
+
+
+@pytest.mark.parametrize(
+    "contexts",
+    [
+        pytest.param([], id="no-contexts"),
+        pytest.param([_context("")], id="empty-text"),
+        pytest.param([_context("   \n\n  ")], id="blank-text"),
+        pytest.param([_context("--- | ---")], id="scaffolding-only"),
+    ],
+)
+def test_no_empty_answer_is_ever_returned(contexts: list[RetrievedChunk]) -> None:
+    answer = ExtractiveGenerator().generate("How fast is light?", contexts)
+
+    assert answer.text == REFUSAL
+    assert answer.text.strip()
+
+
+def test_an_empty_question_is_refused_not_answered() -> None:
+    answer = ExtractiveGenerator().generate("", [_context(LIGHT_TEXT)])
+
+    assert answer.text == REFUSAL
+
+
+# --------------------------------------------------------------------------- #
+# 8. a one-content-word question is not evidence (audit §15)
+# --------------------------------------------------------------------------- #
+def test_a_question_with_one_content_word_is_refused() -> None:
+    """"how is it done?" has one content word, so coverage is 1.0 on anything."""
+    contexts = [_context("It is about the way in which it is done.")]
+
+    answer = ExtractiveGenerator().generate("how is it done?", contexts)
+
+    assert answer.text == REFUSAL
+
+
+def test_a_question_with_no_content_words_is_refused() -> None:
+    contexts = [_context(LIGHT_TEXT)]
+
+    assert ExtractiveGenerator().generate("???", contexts).text == REFUSAL
+    assert ExtractiveGenerator().generate("😀😀", contexts).text == REFUSAL
+
+
+def test_a_specific_question_still_gets_its_answer() -> None:
+    """The gate is on the question's specificity, not on its length."""
+    answer = ExtractiveGenerator().generate(
+        "What is the velocity of light in empty space?", [_context(LIGHT_TEXT)]
+    )
+
+    assert answer.text != REFUSAL
+    assert "300,000" in answer.text

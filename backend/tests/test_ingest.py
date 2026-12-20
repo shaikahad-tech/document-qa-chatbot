@@ -7,8 +7,13 @@ the offline ``HashingEmbedder``, so no network or API key is involved.
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
+import random
 import sys
 import threading
+import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -672,3 +677,236 @@ def test_a_hash_line_in_plain_text_is_not_a_heading(tmp_path: Path) -> None:
 
     assert [page.heading for page in pages] == [None]
     assert "# not a heading" in pages[0].text
+
+
+# --------------------------------------------------------------------------- #
+# audit regressions: MIME, duplicates, size cap, titles (F15-F18)
+# --------------------------------------------------------------------------- #
+def test_client_mime_is_normalised_from_the_suffix(tmp_path: Path) -> None:
+    """A browser's ``content_type`` is a hint, not the truth (F15)."""
+    settings = make_settings(tmp_path)
+    ingestor, _store = make_ingestor(settings)
+
+    markdown = ingestor.ingest_bytes(
+        b"# Notes\n\n" + PARAGRAPH.encode(), "notes.md", "text/plain"
+    )
+    plain = ingestor.ingest_bytes((PARAGRAPH * 2).encode(), "notes.txt", "application/pdf")
+
+    assert markdown["mime"] == "text/markdown"
+    assert plain["mime"] == "text/plain"
+
+
+def test_a_client_mime_that_agrees_with_the_suffix_is_kept(tmp_path: Path) -> None:
+    """The client value survives when it is a known alias for the suffix."""
+    settings = make_settings(tmp_path)
+    ingestor, _store = make_ingestor(settings)
+
+    document = ingestor.ingest_bytes(
+        b"# Notes\n\n" + PARAGRAPH.encode(), "notes.md", "text/x-markdown; charset=utf-8"
+    )
+
+    assert document["mime"] == "text/x-markdown; charset=utf-8"
+
+
+def test_a_duplicate_upload_reports_the_callers_own_filename(tmp_path: Path) -> None:
+    """The second uploader must not be shown the first uploader's name (F16)."""
+    settings = make_settings(tmp_path)
+    ingestor, store = make_ingestor(settings)
+    payload = b"# Notes\n\n" + PARAGRAPH.encode()
+
+    first = ingestor.ingest_bytes(payload, "notes.md", "text/markdown")
+    second = ingestor.ingest_bytes(payload, "notes-copy.md", "text/plain")
+
+    assert second["id"] == first["id"]
+    assert second["filename"] == "notes-copy.md"
+    assert second["mime"] == "text/markdown"
+    assert second["duplicate"] is True
+    assert first["duplicate"] is False
+    assert len(store.list_documents()) == 1
+
+
+def test_ingest_file_enforces_the_upload_size_cap(tmp_path: Path) -> None:
+    """The sample/CLI path used to bypass ``max_upload_mb`` entirely (F17)."""
+    settings = make_settings(tmp_path)  # max_upload_mb=1
+    ingestor, store = make_ingestor(settings)
+    oversized = tmp_path / "huge.txt"
+    oversized.write_bytes(b"word " * (settings.max_upload_bytes // 5 + 1_000))
+
+    with pytest.raises(IngestionError) as excinfo:
+        ingestor.ingest_file(oversized)
+
+    assert "too large" in str(excinfo.value)
+    assert store.list_documents() == []
+
+
+def test_a_long_title_is_cut_on_a_word_boundary(tmp_path: Path) -> None:
+    """``[:_MAX_LABEL]`` used to leave titles ending ``'…icexpialidoc'`` (F18)."""
+    settings = make_settings(tmp_path)
+    ingestor, _store = make_ingestor(settings)
+    words = [f"segment{index:03d}" for index in range(40)]
+    line = " ".join(words)
+    source = tmp_path / "long.txt"
+    source.write_text(f"{line}\n\n{PARAGRAPH}", encoding="utf-8")
+
+    title = ingestor.ingest_file(source)["title"]
+
+    assert len(title) <= 200
+    assert title.endswith("\u2026")
+    kept = title[:-1].rstrip()
+    assert kept
+    assert line.startswith(kept)  # nothing was invented to fill the gap
+    assert kept.split() == words[: len(kept.split())]  # every word is whole
+
+
+# --------------------------------------------------------------------------- #
+# audit regressions: encoding, client errors, orphaned uploads (fuzz F7-F9)
+# --------------------------------------------------------------------------- #
+def test_a_utf16_file_is_decoded_instead_of_indexed_as_mojibake(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, store = make_ingestor(settings)
+    text = "The quarterly revenue was 42 crore.\n\n" + PARAGRAPH
+    source = tmp_path / "utf16.txt"
+    source.write_bytes(text.encode("utf-16"))
+
+    document = ingestor.ingest_file(source)
+
+    assert document["title"] == "The quarterly revenue was 42 crore."
+    assert "\ufffd" not in document["title"]
+    assert all("\x00" not in chunk["text"] for chunk in store.all_chunks())
+
+
+def test_a_binary_upload_is_rejected_and_leaves_nothing_behind(tmp_path: Path) -> None:
+    """Random bytes used to become hundreds of searchable garbage chunks."""
+    settings = make_settings(tmp_path)
+    ingestor, store = make_ingestor(settings)
+
+    with pytest.raises(IngestionError) as excinfo:
+        ingestor.ingest_bytes(random.Random(5).randbytes(50_000), "scan.txt", "text/plain")
+
+    assert "not readable as text" in str(excinfo.value)
+    assert store.list_documents() == []
+    assert _stored_files(settings) == []
+
+
+def _docx_without_document_xml(source: Path, target: Path) -> Path:
+    """A structurally valid .docx with ``word/document.xml`` removed."""
+    import zipfile
+
+    import docx
+
+    document = docx.Document()
+    document.add_paragraph(PARAGRAPH)
+    document.save(str(source))
+    with zipfile.ZipFile(source) as archive:
+        members = [(info, archive.read(info.filename)) for info in archive.infolist()]
+    with zipfile.ZipFile(target, "w") as archive:
+        for info, payload in members:
+            if info.filename != "word/document.xml":
+                archive.writestr(info.filename, payload)
+    return target
+
+
+def test_client_parse_errors_log_one_warning_and_no_traceback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A flood of broken uploads must not be able to fill the log disk (fuzz F7)."""
+    settings = make_settings(tmp_path)
+    ingestor, store = make_ingestor(settings)
+    good_pdf = write_pdf(tmp_path / "good.pdf", PARAGRAPH[:200]).read_bytes()
+    broken = [
+        ("truncated.pdf", good_pdf[: len(good_pdf) // 2]),
+        ("nodoc.docx", _docx_without_document_xml(
+            tmp_path / "full.docx", tmp_path / "nodoc.docx"
+        ).read_bytes()),
+        ("random.pdf", random.Random(9).randbytes(5_000)),
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="app.services.ingest"):
+        for name, payload in broken:
+            with pytest.raises(IngestionError):
+                ingestor.ingest_bytes(payload, name, None)
+
+    records = [record for record in caplog.records if record.name == "app.services.ingest"]
+    assert len(records) == len(broken)
+    assert {record.levelno for record in records} == {logging.WARNING}
+    assert all(record.exc_info is None for record in records)
+    assert all("Traceback" not in (record.exc_text or "") for record in records)
+    assert store.list_documents() == []
+
+
+def test_a_read_only_upload_dir_logs_a_warning_not_a_traceback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, _store = make_ingestor(settings)
+    upload_dir = Path(settings.upload_dir)
+    upload_dir.chmod(0o500)
+    try:
+        with (
+            caplog.at_level(logging.WARNING, logger="app.services.ingest"),
+            pytest.raises(IngestionError) as excinfo,
+        ):
+            ingestor.ingest_bytes(PARAGRAPH.encode(), "notes.txt", "text/plain")
+    finally:
+        upload_dir.chmod(0o700)
+
+    assert "could not be stored" in str(excinfo.value)
+    records = [record for record in caplog.records if record.name == "app.services.ingest"]
+    assert records
+    assert all(record.exc_info is None for record in records)
+    assert all(record.levelno == logging.WARNING for record in records)
+
+
+def test_the_startup_sweep_removes_an_upload_no_document_refers_to(tmp_path: Path) -> None:
+    """A crash between write and insert used to leak the blob forever (fuzz F8)."""
+    settings = make_settings(tmp_path)
+    ingestor, store = make_ingestor(settings)
+    ingestor.ingest_bytes((PARAGRAPH * 2).encode(), "kept.txt", "text/plain")
+    upload_dir = Path(settings.upload_dir)
+
+    orphan = upload_dir / "crashed-mid-ingest.txt"
+    orphan.write_bytes(b"no document row will ever point at me")
+    in_flight = upload_dir / "still-being-ingested.txt"
+    in_flight.write_bytes(b"written a moment ago")
+    long_ago = time.time() - 3600
+    os.utime(orphan, (long_ago, long_ago))
+
+    removed = ingestor.sweep_orphaned_uploads(now=time.time())
+
+    assert removed == 1
+    assert not orphan.exists()
+    assert in_flight.exists()  # too young to judge: it may belong to a live ingest
+    assert len(_stored_files(settings)) == 2  # the referenced upload + the fresh one
+    assert len(store.list_documents()) == 1
+
+
+def test_the_startup_sweep_never_deletes_when_it_cannot_read_the_database(
+    tmp_path: Path,
+) -> None:
+    """If the list of live uploads is unknown, every file looks orphaned: skip."""
+    settings = make_settings(tmp_path)
+    _ingestor, store = make_ingestor(settings)
+    upload_dir = Path(settings.upload_dir)
+    orphan = upload_dir / "unknown.txt"
+    orphan.write_bytes(b"unknown provenance")
+    long_ago = time.time() - 3600
+    os.utime(orphan, (long_ago, long_ago))
+
+    blind = Ingestor(
+        store=store,
+        embedder=get_embedder(settings),
+        settings=replace(settings, db_path=tmp_path / "gone.sqlite3"),
+    )
+
+    assert blind.sweep_orphaned_uploads() == 0
+    assert orphan.exists()
+
+
+def test_the_startup_sweep_tolerates_a_missing_upload_dir(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, _store = make_ingestor(settings)
+    for entry in Path(settings.upload_dir).iterdir():
+        entry.unlink()
+    Path(settings.upload_dir).rmdir()
+
+    assert ingestor.sweep_orphaned_uploads() == 0

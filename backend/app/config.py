@@ -131,6 +131,23 @@ class Settings:
             max_question_chars=_env_int("MAX_QUESTION_CHARS", 4000),
         )
 
+    def __post_init__(self) -> None:
+        """Reject a chunking configuration that cannot make progress.
+
+        ``overlap >= size`` makes the chunker step one word at a time: a 10,000
+        word page produced 9,781 chunks (215x the text) before any cap caught
+        it. Fail at settings load so a bad env var never reaches the chunker.
+        """
+        if self.chunk_size_words < 1:
+            raise ValueError(f"CHUNK_SIZE_WORDS must be positive, got {self.chunk_size_words}")
+        if self.chunk_overlap_words >= self.chunk_size_words:
+            raise ValueError(
+                f"CHUNK_OVERLAP_WORDS ({self.chunk_overlap_words}) must be smaller than "
+                f"CHUNK_SIZE_WORDS ({self.chunk_size_words})"
+            )
+        if self.chunk_overlap_words < 0:
+            raise ValueError(f"CHUNK_OVERLAP_WORDS must not be negative, got {self.chunk_overlap_words}")
+
     def ensure_dirs(self) -> None:
         for directory in (self.db_path.parent, self.upload_dir, self.samples_dir):
             directory.mkdir(parents=True, exist_ok=True)

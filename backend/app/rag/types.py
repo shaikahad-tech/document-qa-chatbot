@@ -54,14 +54,36 @@ class RetrievedChunk:
 
 @dataclass
 class Usage:
-    """Token accounting returned by the LLM provider (best effort)."""
+    """Token accounting returned by the LLM provider (best effort).
+
+    ``prompt_tokens`` / ``completion_tokens`` / ``total_tokens`` are the billed
+    headline numbers. The rest is what the provider reports *inside* them and
+    what was previously dropped on the floor:
+
+    * ``cached_tokens`` -- the part of the prompt served from the provider's
+      context cache (``cachedContentTokenCount``); billed at a lower rate, so
+      without it a cache-hit rate cannot be computed;
+    * ``reasoning_tokens`` -- thinking tokens (``thoughtsTokenCount``), billed
+      as output but not part of the visible answer;
+    * ``prompt_tokens_details`` -- the per-modality split
+      (``promptTokensDetails``), keyed by modality name.
+    """
 
     prompt_tokens: int = 0
     completion_tokens: int = 0
     total_tokens: int = 0
     model: str = ""
+    cached_tokens: int = 0
+    reasoning_tokens: int = 0
+    prompt_tokens_details: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
+        # Deliberately the four keys the API contract pins (see
+        # ``test_stream_done_event_contract``): ``cached_tokens`` /
+        # ``reasoning_tokens`` / ``prompt_tokens_details`` are attributes for
+        # whoever needs the breakdown (cost, cache-hit rate), not extra wire
+        # fields. Adding them here would change the documented ``done.usage``
+        # shape for every client.
         return {
             "prompt_tokens": self.prompt_tokens,
             "completion_tokens": self.completion_tokens,
@@ -72,12 +94,23 @@ class Usage:
 
 @dataclass
 class GeneratedAnswer:
-    """Raw model output before guardrails."""
+    """Raw model output before guardrails.
+
+    ``degraded`` means the provider could not be used and the extractive
+    generator answered instead. ``truncated`` is separate on purpose: the
+    provider did answer, but the answer it produced is incomplete (it hit
+    ``maxOutputTokens``, the stream dropped mid-answer, or the extractive
+    word budget cut a sentence). ``finish_reason`` is the provider's own
+    verdict (``STOP``, ``MAX_TOKENS``, ``SAFETY``, ...), kept so a caller can
+    tell *why* an answer is short without parsing the text.
+    """
 
     text: str
     usage: Usage = field(default_factory=Usage)
     model: str = ""
     degraded: bool = False
+    truncated: bool = False
+    finish_reason: str = ""
 
 
 @dataclass

@@ -48,7 +48,7 @@ from .types import RetrievedChunk
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["Retriever"]
+__all__ = ["Retriever", "clamp_top_k"]
 
 #: Candidate pool multiplier: fetch this many times ``top_k`` from each side
 #: before ranking, so a chunk that is strong on only one signal still surfaces.
@@ -60,6 +60,21 @@ MAX_TOP_K = 50
 #: docstring. Tuned against eval/golden_qa.json (see eval/README.md).
 RANK_DENSE_WEIGHT = 0.75
 RANK_LEXICAL_WEIGHT = 0.25
+
+
+def clamp_top_k(top_k: int | None, default: int = 1) -> int:
+    """The ``top_k`` the retriever will actually use.
+
+    ``top_k`` is clamped to ``[1, MAX_TOP_K]`` before it is used *and* before it
+    reaches the answer-cache key (:func:`app.rag.budget.budget_key`), so ``0``
+    and ``1`` -- which retrieve identically -- share one cache entry. Never
+    raises: an unusable value falls back to ``default``.
+    """
+    try:
+        value = int(top_k if top_k is not None else default)
+    except (TypeError, ValueError):
+        value = int(default)
+    return max(1, min(MAX_TOP_K, value))
 
 
 class Retriever:
@@ -208,12 +223,7 @@ class Retriever:
         )
 
     def _clamp_top_k(self, top_k: int | None) -> int:
-        raw = top_k if top_k is not None else self.settings.top_k
-        try:
-            value = int(raw)
-        except (TypeError, ValueError):
-            value = self.settings.top_k
-        return max(1, min(MAX_TOP_K, value))
+        return clamp_top_k(top_k, self.settings.top_k)
 
     def _finish(
         self,
