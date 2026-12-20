@@ -145,14 +145,17 @@ class GeminiEmbedder:
 
     # -- protocol ---------------------------------------------------------- #
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
-        """Embed ``texts`` in sequential batches of ``batch_size``."""
+        """Embed ``texts`` using one ``batchEmbedContents`` call per batch.
+
+        The per-text endpoint costs one round trip per chunk, which dominates
+        ingestion time on a book-sized document (~0.5 s per chunk). The batch
+        endpoint returns the same vectors in a single request.
+        """
         if not texts:
             return []
         vectors: list[list[float]] = []
         for start in range(0, len(texts), self.batch_size):
-            batch = texts[start : start + self.batch_size]
-            for text in batch:
-                vectors.append(self._embed_one(text))
+            vectors.extend(self._embed_batch(texts[start : start + self.batch_size]))
         return vectors
 
     def embed_query(self, text: str) -> list[float]:
@@ -163,6 +166,10 @@ class GeminiEmbedder:
     @property
     def _endpoint(self) -> str:
         return f"{self.base_url}/models/{self.model}:embedContent"
+
+    @property
+    def _batch_endpoint(self) -> str:
+        return f"{self.base_url}/models/{self.model}:batchEmbedContents"
 
     def _body(self, text: str) -> dict[str, Any]:
         return {
@@ -178,8 +185,35 @@ class GeminiEmbedder:
             raise EmbeddingError("embedContent response contained no embedding values")
         return _prepare(values, self.dim)
 
-    def _request(self, body: dict[str, Any]) -> dict[str, Any]:
+    def _embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """Embed one batch; falls back to per-text calls if the batch is refused."""
+        if len(texts) == 1:
+            return [self._embed_one(texts[0])]
+        payload = self._request(
+            {"requests": [self._body(text) for text in texts]},
+            endpoint=self._batch_endpoint,
+        )
+        embeddings = payload.get("embeddings") if isinstance(payload, dict) else None
+        if not isinstance(embeddings, list) or len(embeddings) != len(texts):
+            logger.warning(
+                "batchEmbedContents returned %s embeddings for %d texts; "
+                "falling back to per-text requests",
+                len(embeddings) if isinstance(embeddings, list) else "no",
+                len(texts),
+            )
+            return [self._embed_one(text) for text in texts]
+        return [
+            _prepare(item["values"], self.dim)
+            if isinstance(item, dict) and isinstance(item.get("values"), list)
+            else self._embed_one(text)
+            for item, text in zip(embeddings, texts, strict=True)
+        ]
+
+    def _request(
+        self, body: dict[str, Any], endpoint: str | None = None
+    ) -> dict[str, Any]:
         """POST one embedding request, retrying transient failures."""
+        target = endpoint or self._endpoint
         headers = {
             "x-goog-api-key": self._api_key,
             "Content-Type": "application/json",
@@ -189,7 +223,7 @@ class GeminiEmbedder:
             try:
                 client = self._ensure_client()
                 response = client.post(
-                    self._endpoint, json=body, headers=headers, timeout=self.timeout
+                    target, json=body, headers=headers, timeout=self.timeout
                 )
             except Exception as exc:
                 last_error = f"transport error: {exc}"

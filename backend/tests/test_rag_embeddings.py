@@ -32,6 +32,10 @@ def _ok(values: list[float]) -> httpx.Response:
     return httpx.Response(200, json={"embedding": {"values": values}})
 
 
+def _batch_ok(count: int, values: list[float]) -> httpx.Response:
+    return httpx.Response(200, json={"embeddings": [{"values": values}] * count})
+
+
 # --------------------------------------------------------------------------- #
 # HashingEmbedder
 # --------------------------------------------------------------------------- #
@@ -131,14 +135,17 @@ def test_gemini_embedder_truncates_and_pads_to_dim() -> None:
     assert padded.embed_query("x") == pytest.approx([1.0, 0.0, 0.0, 0.0], abs=1e-6)
 
 
-def test_gemini_embedder_batches_sequentially(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    calls: list[str] = []
+def test_gemini_embedder_uses_one_request_per_batch() -> None:
+    """A batch of N texts must cost one HTTP call, not N."""
+    calls: list[tuple[str, list[str]]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode())
-        calls.append(body["content"]["parts"][0]["text"])
+        if "requests" in body:
+            texts = [item["content"]["parts"][0]["text"] for item in body["requests"]]
+            calls.append(("batch", texts))
+            return _batch_ok(len(texts), [1.0, 0.0])
+        calls.append(("single", [body["content"]["parts"][0]["text"]]))
         return _ok([1.0, 0.0])
 
     embedder = GeminiEmbedder(
@@ -146,8 +153,27 @@ def test_gemini_embedder_batches_sequentially(
     )
     vectors = embedder.embed_documents(["a", "b", "c"])
 
-    assert calls == ["a", "b", "c"]
+    assert calls == [("batch", ["a", "b"]), ("single", ["c"])]
     assert len(vectors) == 3
+
+
+def test_gemini_embedder_falls_back_to_per_text_on_a_short_batch() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode())
+        if "requests" in body:
+            return _batch_ok(1, [1.0, 0.0])  # one embedding for two texts
+        calls.append(body["content"]["parts"][0]["text"])
+        return _ok([1.0, 0.0])
+
+    embedder = GeminiEmbedder(
+        api_key="k", dim=2, batch_size=2, client=_mock_client(handler)
+    )
+    vectors = embedder.embed_documents(["a", "b"])
+
+    assert calls == ["a", "b"]
+    assert len(vectors) == 2
 
 
 def test_gemini_embedder_retries_on_429(monkeypatch: pytest.MonkeyPatch) -> None:
