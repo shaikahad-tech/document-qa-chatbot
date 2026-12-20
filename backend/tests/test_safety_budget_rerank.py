@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import sys
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.rag.budget import AnswerCache, budget_key, fit_contexts
+from app.rag.budget import CONTEXT_OVERHEAD_TOKENS, AnswerCache, budget_key, fit_contexts
+from app.rag.chunker import estimate_tokens
+from app.rag.pipeline import RAGPipeline
 from app.rag.rerank import coverage, rerank
+from app.rag.retriever import Retriever
 from app.rag.safety import detect_injection, neutralise_markup, wrap_context
 from app.rag.types import AnswerResult, RetrievedChunk, Usage
 
@@ -82,7 +87,6 @@ def test_rerank_keeps_the_original_retrieval_score() -> None:
     contexts = [_context("alpha beta", 0.9), _context("gamma delta", 0.5)]
     ordered = rerank("alpha", contexts)
 
-    # every candidate comes back: truncation is the caller's job
     assert len(ordered) == 2
     assert ordered[0].score == 0.9
 
@@ -118,6 +122,37 @@ def test_fit_contexts_always_keeps_something() -> None:
     assert kept[0].text.endswith("...")
 
 
+def test_fit_contexts_truncation_never_exceeds_the_budget() -> None:
+    """The old floor of 160 characters ignored any budget smaller than that."""
+    contexts = [_context("The speed of light is constant. " * 200, 0.9)]
+
+    for budget in (40, 50, 80, 200, 400):
+        kept, dropped = fit_contexts(contexts, budget_tokens=budget)
+
+        assert len(kept) == 1
+        assert dropped == 0
+        assert kept[0].text.endswith("...")
+        assert estimate_tokens(kept[0].text) + CONTEXT_OVERHEAD_TOKENS <= budget
+
+
+def test_fit_contexts_truncation_cuts_on_a_word_boundary() -> None:
+    contexts = [_context("antidisestablishmentarianism " * 100, 0.9)]
+
+    kept, _dropped = fit_contexts(contexts, budget_tokens=60)
+
+    body = kept[0].text.removesuffix("...")
+    assert body.strip() == body  # no trailing space before the ellipsis
+    assert set(body.split()) == {"antidisestablishmentarianism"}
+
+
+def test_fit_contexts_truncation_prefers_a_sentence_boundary() -> None:
+    contexts = [_context("First sentence is here. Second sentence follows. " * 50, 0.9)]
+
+    kept, _dropped = fit_contexts(contexts, budget_tokens=60)
+
+    assert kept[0].text.removesuffix("...").endswith(".")
+
+
 def test_fit_contexts_with_no_budget_returns_everything() -> None:
     contexts = [_context("a", 0.9), _context("b", 0.8)]
     kept, dropped = fit_contexts(contexts, budget_tokens=0)
@@ -126,12 +161,26 @@ def test_fit_contexts_with_no_budget_returns_everything() -> None:
 
 
 def test_budget_key_changes_with_scope_question_and_corpus() -> None:
-    base = budget_key("What is time dilation?", None, 10)
-    assert base != budget_key("What is time dilation?", ["doc-a"], 10)
-    assert base != budget_key("What is length contraction?", None, 10)
-    assert base != budget_key("What is time dilation?", None, 11)
+    base = budget_key("What is time dilation?", None, 10, 5, 0.15)
+    assert base != budget_key("What is time dilation?", ["doc-a"], 10, 5, 0.15)
+    assert base != budget_key("What is length contraction?", None, 10, 5, 0.15)
+    assert base != budget_key("What is time dilation?", None, 11, 5, 0.15)
     # formatting differences must not defeat the cache
-    assert base == budget_key("  what is   time dilation? ", None, 10)
+    assert base == budget_key("  what is   time dilation? ", None, 10, 5, 0.15)
+
+
+def test_budget_key_separates_top_k_and_min_score() -> None:
+    """A top_k=1 request must never be answered from a top_k=5 entry."""
+    base = budget_key("What is time dilation?", None, 10, 5, 0.15)
+    assert base != budget_key("What is time dilation?", None, 10, 1, 0.15)
+    assert base != budget_key("What is time dilation?", None, 10, 5, 0.2)
+
+
+def test_budget_key_separates_two_corpora_of_the_same_size() -> None:
+    """Deleting A and ingesting B keeps the chunk count but not the corpus."""
+    before = budget_key("What is time dilation?", None, 7, 5, 0.15)
+    after = budget_key("What is time dilation?", None, 8, 5, 0.15)
+    assert before != after
 
 
 # --------------------------------------------------------------------------- #
@@ -163,6 +212,92 @@ def test_cache_of_zero_disables_caching() -> None:
     cache.put("k", AnswerResult(answer="x"))
     assert cache.get("k") is None
     assert len(cache) == 0
+
+
+def test_cache_survives_concurrent_put_and_get() -> None:
+    """Several threads hammering the same cache must never raise."""
+    cache = AnswerCache(maxsize=4)
+    errors: list[BaseException] = []
+    start = threading.Barrier(8)
+
+    def worker(seed: int) -> None:
+        try:
+            start.wait(timeout=5)
+            for step in range(400):
+                key = f"k{(seed * 7919 + step) % 16}"
+                if step % 3:
+                    cache.put(key, AnswerResult(answer="answer"))
+                else:
+                    cache.get(key)
+                len(cache)
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(seed,)) for seed in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert len(cache) <= cache.maxsize
+
+
+class _GatedDict(OrderedDict):
+    """``OrderedDict`` that pauses inside ``get``, after the lookup.
+
+    ``AnswerCache.get`` reads an entry and *then* moves it to the end. An
+    eviction that lands between those two steps makes ``move_to_end`` raise
+    ``KeyError`` -- an uncaught 500 on a cache hit. The real window is a couple
+    of bytecodes wide; this widens it so the interleaving is deterministic.
+    """
+
+    inside = threading.Event()
+    release = threading.Event()
+
+    def get(self, key, default=None):
+        value = super().get(key, default)
+        if value is not None:
+            self.inside.set()
+            self.release.wait(timeout=0.3)
+        return value
+
+
+def test_a_concurrent_eviction_cannot_tear_a_cache_hit() -> None:
+    cache = AnswerCache(maxsize=1)
+    cache._entries = _GatedDict()
+    cache.put("k", AnswerResult(answer="x"))
+    errors: list[BaseException] = []
+
+    def reader() -> None:
+        try:
+            cache.get("k")
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=reader)
+    thread.start()
+    assert cache._entries.inside.wait(timeout=2), "the reader never entered get()"
+    # With the lock this blocks until the hit is complete; without it, it
+    # evicts "k" from under the reader.
+    cache.put("other", AnswerResult(answer="y"))
+    cache._entries.release.set()
+    thread.join()
+
+    assert errors == []
+    assert cache.get("other") is not None
+
+
+def test_cache_clear_drops_everything() -> None:
+    cache = AnswerCache(maxsize=2)
+    cache.put("k", AnswerResult(answer="x"))
+    cache.get("k")
+
+    cache.clear()
+
+    assert cache.get("k") is None
+    assert len(cache) == 0
+    assert cache.hits == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -222,3 +357,65 @@ def test_pipeline_answers_from_cache_without_calling_the_model_twice(
     assert generator.calls == 1
     assert first.answer == second.answer
     assert "served from answer cache" in second.notes
+
+# --------------------------------------------------------------------------- #
+# cache invalidation, end to end
+# --------------------------------------------------------------------------- #
+class _LiveRetriever(Retriever):
+    """Returns whatever the store holds right now, so chunk ids stay real."""
+
+    def retrieve(self, question, top_k=None, document_ids=None):
+        return [
+            RetrievedChunk(
+                chunk_id=chunk["id"],
+                document_id=chunk["document_id"],
+                document_title=chunk["document_title"],
+                text=chunk["text"],
+                score=0.9,
+                dense_score=0.9,
+            )
+            for chunk in self.store.all_chunks()[: (top_k or 5)]
+        ]
+
+
+def _ingest_one(store, text):
+    from app.rag.chunker import chunk_pages
+    from app.rag.types import Page
+
+    return store.add_document(
+        {"filename": "x.txt", "title": text[:24], "mime": "text/plain", "size_bytes": 1,
+         "pages": 1, "chunk_count": 1, "source": "upload", "status": "ready"},
+        chunk_pages([Page(text=text)], 200, 20),
+        [[0.1] * 8],
+    )
+
+
+def test_a_deleted_document_is_never_answered_from_the_cache(store, tmp_settings) -> None:
+    generator = _CountingGenerator()
+    pipeline = RAGPipeline(_LiveRetriever(None, store, tmp_settings), generator, store, tmp_settings)
+
+    first_document = _ingest_one(store, "Alpha document about photosynthesis in leaves.")
+    first = pipeline.answer("What is the document about?", persist=False)
+    store.delete_document(first_document)
+    _ingest_one(store, "Beta document about volcanoes and lava flows.")
+
+    second = pipeline.answer("What is the document about?", persist=False)
+
+    # The fake generator returns a fixed string, so the answer text proves
+    # nothing here; the two real invariants are that the model was consulted
+    # again and that every citation points at a chunk that still exists.
+    assert generator.calls == 2, "the deleted document's answer was served from the cache"
+    assert first.contexts[0].chunk_id != second.contexts[0].chunk_id
+    live_chunk_ids = {chunk["id"] for chunk in store.all_chunks()}
+    assert {context.chunk_id for context in second.contexts} <= live_chunk_ids
+
+
+def test_top_k_is_part_of_the_cache_key(store, tmp_settings) -> None:
+    generator = _CountingGenerator()
+    pipeline = RAGPipeline(_LiveRetriever(None, store, tmp_settings), generator, store, tmp_settings)
+    _ingest_one(store, "Alpha document about photosynthesis in leaves.")
+
+    pipeline.answer("What is the document about?", top_k=5, persist=False)
+    pipeline.answer("What is the document about?", top_k=1, persist=False)
+
+    assert generator.calls == 2, "a top_k=1 request was served the top_k=5 entry"

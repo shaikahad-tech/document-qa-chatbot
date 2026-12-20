@@ -156,3 +156,65 @@ The source document is public domain and can be fetched with:
 curl -fsSL https://www.gutenberg.org/cache/epub/30155/pg30155.txt \
   | sed 's/\r$//' > data/samples/relativity.txt
 ```
+
+---
+
+# Measured results
+
+Both runs are the **offline engine** (deterministic hashing embeddings + extractive
+answering), `k = 5`. They are the floor, not the ceiling: with a key, embeddings and
+generation both improve, but the numbers below are reproducible by anyone, with no
+network and no secrets — which is why they are the CI gate.
+
+| metric | relativity (15 items) | product handbook (10 items) |
+|---|---|---|
+| hit-rate@5 | **1.000** | **1.000** |
+| MRR | **0.763** | **1.000** |
+| answer-keyword recall | **0.846** | **1.000** |
+| refusal accuracy (unanswerable) | **1.000** | **1.000** |
+| false-refusal rate (answerable) | **0.000** | **0.000** |
+| pass rate | **0.933** (14/15) | **1.000** (10/10) |
+| mean / p95 latency | 3.6 ms / 3.0 ms | 1.6 ms / 2.8 ms |
+
+```bash
+python scripts/eval_rag.py --doc data/samples/relativity.txt --offline --out eval/report.json
+python scripts/eval_rag.py --doc data/samples/product_handbook.md \
+       --golden eval/handbook_golden.json --offline --out eval/report_handbook.json
+```
+
+## How these numbers were reached
+
+The first measured baseline was much worse, and the gap was diagnostic rather than
+mysterious:
+
+| | pass rate | keyword recall | refusal accuracy |
+|---|---|---|---|
+| first measurement | 0.467 | 0.641 | 0.000 |
+| after fixing the answerer | 0.933 | 0.846 | 1.000 |
+
+Retrieval was never the problem — hit-rate@5 was 1.000 from the start. Every failure sat in
+the extractive answerer:
+
+1. **The sentence splitter deleted 27% of the corpus**, because it required a sentence to
+   start with a capital letter or a digit. It also never produced a sentence from a
+   Markdown table row (no full stop), so questions whose answer is a number in a table were
+   unanswerable no matter how good retrieval was. Fixed: split on newlines and terminators,
+   keep table rows whole, drop nothing.
+2. **Selection was a bag-of-words contest** that a short sentence echoing the question
+   always won. Fixed: IDF-weighted coverage, a bonus for sentences stating a value when the
+   question asks for one, best sentence per context first, cap of 4 sentences.
+3. **Refusal never fired.** Fixed with a coverage floor of 0.50 on the answer against the
+   question's content words (answerable items cover 0.62–1.00, unanswerable 0.38–0.43).
+
+An **absolute floor on the retrieval score was measured and removed**: across three corpora
+(relativity, the handbook, a short device manual) answerable items scored 0.26–0.59 and
+unanswerable ones 0.11–0.39. The ranges overlap completely, so any constant either refuses
+real answers or none. Coverage separates; raw score does not.
+
+## What this suite does not measure
+
+- **Fluency or paraphrase.** The offline answerer quotes; it cannot rephrase. Keyword recall
+  is a proxy for "the facts are there", not for readability.
+- **The Gemini path.** No key, no network in CI. Run without `--offline` to measure it.
+- **Multi-hop questions.** Two of the 25 items need a fact joined across sentences; one still
+  fails offline (`q06`), and extraction cannot fix it — that is a semantic-check problem.

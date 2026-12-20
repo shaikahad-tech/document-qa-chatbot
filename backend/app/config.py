@@ -88,7 +88,7 @@ class Settings:
     offline_mode: bool = False
     request_timeout: float = 60.0
     embed_batch_size: int = 32
-    max_question_chars: int = 2000
+    max_question_chars: int = 4000
 
     @property
     def gemini_enabled(self) -> bool:
@@ -124,7 +124,7 @@ class Settings:
             offline_mode=_env_bool("OFFLINE_MODE", False),
             request_timeout=_env_float("REQUEST_TIMEOUT", 60.0),
             embed_batch_size=_env_int("EMBED_BATCH_SIZE", 32),
-            max_question_chars=_env_int("MAX_QUESTION_CHARS", 2000),
+            max_question_chars=_env_int("MAX_QUESTION_CHARS", 4000),
         )
 
     def ensure_dirs(self) -> None:

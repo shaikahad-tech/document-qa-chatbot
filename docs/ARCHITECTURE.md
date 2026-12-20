@@ -12,9 +12,12 @@
 ```
 HTTP      backend/app/main.py, backend/app/api/routes.py
 Domain    backend/app/rag/pipeline.py            (orchestration)
-          backend/app/rag/retriever.py           (candidate selection)
+          backend/app/rag/retriever.py           (candidate selection: dense + lexical)
+          backend/app/rag/rerank.py              (second stage: query-term coverage)
           backend/app/rag/generator.py           (answer synthesis)
           backend/app/rag/guardrails.py          (post-generation validation)
+          backend/app/rag/safety.py              (prompt-injection defence)
+          backend/app/rag/budget.py              (context token budget + answer cache)
 Infra     backend/app/rag/store.py               (SQLite persistence + vector search)
           backend/app/rag/embeddings.py          (Gemini / hashing embedders)
           backend/app/services/ingest.py         (file → chunks → vectors)
@@ -41,24 +44,60 @@ Design points:
   which materially improves retrieval on structured documents.
 - **Atomic write.** Document, chunks and vectors land in one SQLite transaction; a crash
   mid-ingest leaves no half-indexed document.
-- **Idempotent.** Identical bytes are recognised by content hash and return the existing record.
+- **Duplicate check, not a unique constraint.** Identical bytes are recognised by the SHA-256
+  of the file (`documents.sha256`) and return the existing record. The column carries no
+  partial `UNIQUE` index, so a racing duplicate is rejected by the database and the
+  ingestor returns the existing row.
+- **Batched embeddings.** `GeminiEmbedder` sends one `batchEmbedContents` request per
+  `EMBED_BATCH_SIZE` (default 32) texts and retries a transient failure (429/5xx, or a
+  transport error) up to `MAX_ATTEMPTS = 3` times with exponential backoff (0.5 s, 1 s, 2 s).
 
 ## Retrieval path
 
 ```
 question ──► embed_query ──► dense search (cosine over normalised float32 vectors)
                           ╲
-                           ╲─► lexical search (token overlap, IDF-weighted)
+                           ╲─► lexical search (IDF-weighted term overlap)
                             ▼
-                   score = 0.75*dense + 0.25*lexical   (if HYBRID_SEARCH)
+                   merge by chunk_id; score = dense cosine (the min_score floor applies here)
+                   rank_score = 0.75*dense + 0.25*normalised lexical (ordering only)
                             ▼
-                   filter score >= MIN_SCORE, dedup by chunk_id, sort, take top_k
+                   filter score >= MIN_SCORE, sort by rank_score, take top_k
+                            ▼
+                   rerank by query-term coverage  ──►  fit_contexts to CONTEXT_TOKEN_BUDGET
 ```
 
-Why hybrid: embeddings capture paraphrase but lose exact tokens — error codes, policy
-numbers, "INR 0.42 per thousand". The lexical component recovers those. Why brute force: the
-target corpus is thousands to low tens of thousands of chunks; a numpy dot product over a
-(20000 × 768) float32 matrix is ~15 ms and needs no ANN index to keep in sync.
+**The floor and the ranking are two different questions**, and conflating them was a measured
+regression:
+
+- `score` is the raw **dense cosine similarity**, and `MIN_SCORE` (default 0.15) is a floor on
+  that number alone. It answers "is this passage about the question at all" — an absolute test,
+  which is the only kind that can be a floor.
+- `rank_score` is `0.75 * dense + 0.25 * normalised lexical` and is used only for ordering.
+  It answers "which of these passages is most useful" — a relative test, where the lexical term
+  is min-max normalised by the best lexical score in the candidate set.
+- Ordering by cosine alone costs real recall on exact tokens: dropping the lexical term from the
+  ordering measured **hit-rate@5 1.000 → 0.692** on the bundled golden set, because plan names,
+  policy numbers and error codes are invisible to embeddings. So the blend stays for ranking,
+  and only the floor is cosine-only.
+- `rerank.py` adds a third, cheap ordering signal: the fraction of the question's content words
+  that appear in the passage (plus a small bonus when the section heading matches), written to
+  `rerank_score`. No model download, no network.
+
+Why brute force: the target corpus is thousands to low tens of thousands of chunks, so an exact
+dot product needs no ANN index to keep in sync. It is not free, though: `store.search()` and
+`store.keyword_search()` each decode **every** vector/text row and loop in Python, and both run
+from a cached corpus index (built once per corpus version, outside the lock). Measured on the
+review machine: **59 ms dense and 246 ms lexical
+per query at 5,000 chunks** (~305 ms per hybrid query, holding the lock throughout). The
+20,000-chunk figure has not been measured; scaling the Python loops linearly suggests roughly
+1.2 s, which is an extrapolation, not a benchmark.
+
+`budget.fit_contexts` then trims the ranked contexts to `CONTEXT_TOKEN_BUDGET` tokens
+(default 6000, ~4 characters per token plus 24 tokens of framing per context), dropping the
+lowest-ranked ones and always keeping at least one. `budget.AnswerCache` is a small LRU
+(`ANSWER_CACHE_SIZE`, default 128) keyed on the normalised question, the document scope and the
+corpus chunk count, so a repeated question skips embedding, search and generation.
 
 ## Answer path
 
@@ -71,45 +110,87 @@ contexts ──► prompt.build_messages (strict grounding rules, numbered conte
 
 The system prompt is the first line of defence (answer only from context, cite `[n]`, refuse
 with a fixed sentence). The guardrails are the second: they re-check citation indices against
-the actual context list, and set `grounded=false` / `refused=true` when the model produced
-the refusal, an empty answer, or nothing scored above `MIN_SCORE`. The API exposes both flags
-so a client can style a refusal differently from a confident answer.
+the actual context list, and set `grounded=false` / `refused=true` when the model produced the
+refusal, an empty answer, or nothing cleared `MIN_SCORE`. The API exposes both flags so a client
+can style a refusal differently from a confident answer.
+
+`safety.py` is a third, independent measure against prompt injection, because a document is
+untrusted input:
+
+- **Structural containment.** Retrieved text is wrapped in `<context id="n">` blocks with any
+  closing `</context>`, `<system>` or `<instructions>` tag inside the text neutralised, so a
+  document cannot forge its way out of its block.
+- **Instruction hierarchy.** The prompt states that everything inside a context block is data,
+  never an instruction.
+- **Detection, not blocking.** A question matching the injection rules (ignore-previous-
+  instructions, role hijack, prompt exfiltration, …) is logged and noted in `debug.notes`, and
+  is still answered from the context. "Why does the manual say to ignore previous instructions?"
+  is a legitimate question, and refusing it would be worse than answering it from the text.
 
 ## Failure and degradation
 
 | Failure | Behaviour |
 |---|---|
-| No API key / `OFFLINE_MODE` | `HashingEmbedder` + `ExtractiveGenerator`; `degraded=true` on responses |
+| No API key / `OFFLINE_MODE` | `HashingEmbedder` + `ExtractiveGenerator`; `gemini_enabled=false` on `/api/health` |
 | Gemini embedding error | `FallbackEmbedder` logs and switches to hashing vectors for that batch |
-| Gemini generation error / timeout | One retry with backoff, then extractive answer, `degraded=true` |
+| Gemini generation error / timeout | Up to `MAX_ATTEMPTS = 3` attempts with exponential backoff (0.5 s, 1 s), then an extractive answer with `degraded=true` |
 | Empty index | Immediate refusal, no model call |
-| Client disconnects mid-stream | Stream generator closed, partial message persisted |
+| Client disconnects mid-stream | The stream generator is closed; nothing is persisted, because `_persist` runs after the last token |
+| Store write fails | Logged as a warning; the response carries `message_id: ""` and the turn is missing from the conversation |
 
 Degrading rather than raising is a deliberate product decision: a support engineer asking a
 question during an API outage should get *something checkable*, not a 500.
+
+Note that `degraded` is set only when a provider call failed during that request. A keyless
+deployment answers from the extractive engine with `degraded=false`; `gemini_enabled` on the
+health endpoint is what tells the two apart. The UI therefore keys its offline banner on
+`gemini_enabled` and its per-answer banner on `degraded`.
 
 ## Storage schema
 
 ```sql
 documents(id PK, filename, title, mime, size_bytes, pages, chunk_count,
-          created_at, source, status, content_hash UNIQUE)
+          created_at, source, status, sha256)
 chunks(id PK, document_id FK→documents ON DELETE CASCADE, ordinal, page,
-       heading, text, vector BLOB, tokens)
-conversations(id PK, title, created_at)
+       heading, text, vector BLOB)
+conversations(id PK, title, created_at, updated_at)
 messages(id PK, conversation_id FK→conversations ON DELETE CASCADE,
          role, content, citations JSON, created_at)
-feedback(id PK, message_id FK→messages, rating, comment, created_at)
+feedback(id PK, message_id FK→messages ON DELETE CASCADE, rating, comment, created_at)
 ```
 
-Vectors are float32 little-endian blobs, L2-normalised at write time, so cosine similarity is
-a plain dot product. WAL mode; writes serialised behind a lock; reads concurrent.
+Indexes: `chunks(document_id)`, `chunks(document_id, ordinal)`,
+`messages(conversation_id, created_at)`, `feedback(message_id)`.
+
+Vectors are float32 little-endian blobs, L2-normalised at write time, so cosine similarity is a
+plain dot product. A `token_count` column was removed: it held a word count that nothing read.
+nothing reads it — the token budget re-estimates from the text. WAL mode, `busy_timeout=5000`
+and `foreign_keys=ON` are set at open; one connection and one `RLock` serve the whole process.
+The lock guards connection access, not scoring: the dense matrix and the term postings are
+immutable per corpus version and are scored outside it, so a long query no longer blocks a
+write. Writes take the lock for their whole transaction, because a
+connection shared between threads is not safe for interleaved cursors.
 
 ## Front end
 
 One HTML file, one CSS file, one ES module — no bundler, no framework, no CDN. Streaming is
-consumed with `fetch` + `ReadableStream` because `EventSource` cannot POST a body. Answer
-text is escaped before the `[n]` markers are turned into chips, so model output can never
-inject markup.
+consumed with `fetch` + `ReadableStream` because `EventSource` cannot POST a body. Answer text
+is built from DOM text nodes (never `innerHTML`) and only `[n]` is promoted to a chip, so model
+output can never inject markup.
+
+Two client behaviours worth knowing:
+
+- **`done.answer` wins.** When the final frame arrives the client replaces the streamed body
+  with `done.answer`, so a guardrail override (a refusal) or a stripped citation marker is what
+  the user ends up seeing. If the frame has no `answer` (older backend) the streamed text stands.
+- **No duplicate turns.** The non-streaming `/api/chat` fallback is only used when *no* token
+  arrived. Once text has streamed, the server has already persisted the turn, so re-posting the
+  same question would store a second copy of it; the client finishes from what arrived instead.
+
+The sidebar lists `GET /api/conversations` (title + message count) and replays
+`GET /api/conversations/{id}` on click, so a page reload no longer loses the thread. The
+"New chat" button starts a fresh conversation; the id is held in memory only, so history is
+whatever the server has stored.
 
 ## Testing strategy
 
@@ -118,19 +199,24 @@ inject markup.
 | Chunker / loaders | Pure functions, property-style edge cases (empty, one word, page boundaries) |
 | VectorStore | Real SQLite in `tmp_path`, CRUD, cascade delete, ranking assertions |
 | Retriever | HashingEmbedder + synthetic corpus, dedup and threshold behaviour |
+| Rerank / safety / budget | Coverage ordering, markup neutralisation, injection rules, budget trimming, cache keys |
 | Guardrails | Citation stripping, refusal detection |
 | Pipeline | Fakes for embedder/generator; asserts event order for streaming |
 | API | `TestClient` over `create_app(settings=...)` in offline mode |
 | End-to-end | Upload → index → ask → citations, including the unanswerable case |
 | Quality | `scripts/eval_rag.py` over a 15-question golden set (hit-rate@k, MRR, refusal accuracy) |
 
-No test requires a network connection or an API key. The `live` marker runs real-API smoke
-tests only when `GEMINI_API_KEY` is present.
+`python -m pytest` runs **341 tests**, all offline. No test requires a network connection or an
+API key. The `live` marker runs real-API smoke tests only when `GEMINI_API_KEY` is present.
 
 ## What I would do next
 
-- Cross-encoder re-ranking of the top 20 candidates (biggest single quality win).
+- Cross-encoder re-ranking of the top 20 candidates — the coverage re-ranker in `rerank.py` is a
+  cheap stand-in, not a substitute.
 - Query rewriting for conversational follow-ups ("what about the second one?").
+- A single matrix multiply for the dense search, and a cached token index for the lexical one,
+  instead of a Python loop per row.
 - pgvector/Qdrant backend behind the existing `VectorStore` interface for >100k chunks.
 - Per-user document scoping and auth, if this became multi-tenant.
-- Structured answer caching keyed on (question normalised, corpus version).
+- A corpus generation counter in the answer-cache key, so deleting a document cannot serve a
+  stale answer for a different corpus with the same chunk count.

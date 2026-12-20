@@ -1,0 +1,123 @@
+{
+  "suite": "meridian-handbook-golden-qa",
+  "version": 1,
+  "document": {
+    "title": "Meridian Analytics Platform \u2014 Product Handbook",
+    "expected_filename": "data/samples/product_handbook.md"
+  },
+  "notes": [
+    "Reconstructed from section 4 of RAG_QA_eval_report.md; every answer_keyword and gold_section verified as a literal substring of the document."
+  ],
+  "items": [
+    {
+      "id": "h01",
+      "type": "table-number",
+      "question": "How many monthly events does the Growth plan include?",
+      "expected_answer": "The Growth plan includes 25 million events per month (and 25 seats, 24 months retention, 8 business hours support).",
+      "answer_keywords": [
+        "Growth",
+        "25 million events"
+      ],
+      "gold_section": "| 25 million events | 24 months"
+    },
+    {
+      "id": "h02",
+      "type": "table-number",
+      "question": "What is the data retention period on the Enterprise plan?",
+      "expected_answer": "Data is retained for 60 months on the Enterprise plan.",
+      "answer_keywords": [
+        "Enterprise",
+        "60 months"
+      ],
+      "gold_section": "| 60 months | 1 hour, 24x7 |"
+    },
+    {
+      "id": "h03",
+      "type": "factual",
+      "question": "What is the largest number of events and payload size a single ingestion request may contain?",
+      "expected_answer": "A single request may contain at most 5,000 events and 8 MB of compressed payload.",
+      "answer_keywords": [
+        "5,000 events",
+        "8 MB"
+      ],
+      "gold_section": "A single request may contain at most 5,000 events and 8 MB"
+    },
+    {
+      "id": "h04",
+      "type": "factual",
+      "question": "How long are events kept in the dead-letter queue?",
+      "expected_answer": "Events that fail schema validation are written to the dead-letter queue and retained for 14 days.",
+      "answer_keywords": [
+        "dead-letter",
+        "14 days"
+      ],
+      "gold_section": "written to the dead-letter queue and retained for 14 days"
+    },
+    {
+      "id": "h05",
+      "type": "factual",
+      "question": "What is the published availability target for the query engine?",
+      "expected_answer": "99.5% monthly for the query engine.",
+      "answer_keywords": [
+        "99.5%",
+        "query engine"
+      ],
+      "gold_section": "99.5% monthly"
+    },
+    {
+      "id": "h06",
+      "type": "definition",
+      "question": "What encryption standard protects data at rest?",
+      "expected_answer": "Data is encrypted at rest with AES-256.",
+      "answer_keywords": [
+        "AES-256"
+      ],
+      "gold_section": "at rest with AES-256"
+    },
+    {
+      "id": "h07",
+      "type": "factual",
+      "question": "For how long does the platform deduplicate events on the idempotency key?",
+      "expected_answer": "The platform deduplicates on that key for 72 hours.",
+      "answer_keywords": [
+        "72 hours"
+      ],
+      "gold_section": "deduplicates on that key for 72 hours"
+    },
+    {
+      "id": "h08",
+      "type": "factual",
+      "question": "What is the response time for a SEV-1 incident?",
+      "expected_answer": "SEV-1 means ingestion or login unavailable for any customer; response is 15 minutes.",
+      "answer_keywords": [
+        "SEV-1",
+        "15 minutes"
+      ],
+      "gold_section": "ingestion or login unavailable for any customer"
+    },
+    {
+      "id": "h09",
+      "type": "unanswerable",
+      "question": "How many vCPUs does each query engine node have?",
+      "expected_answer": "The handbook never states vCPU counts, so a correct system refuses.",
+      "answer_keywords": [
+        "could not find that in the provided document",
+        "could not find",
+        "provided document"
+      ],
+      "gold_section": "query engine supports three modes"
+    },
+    {
+      "id": "h10",
+      "type": "unanswerable",
+      "question": "What is the phone number of the 24x7 support line?",
+      "expected_answer": "The handbook names a 24x7 phone line for Enterprise customers but never gives its number, so a correct system refuses.",
+      "answer_keywords": [
+        "could not find that in the provided document",
+        "could not find",
+        "provided document"
+      ],
+      "gold_section": "24x7 phone line for Enterprise customers"
+    }
+  ]
+}

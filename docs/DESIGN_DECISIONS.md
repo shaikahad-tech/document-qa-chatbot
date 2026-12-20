@@ -9,31 +9,44 @@ my mind. Written to be read by whoever picks this up next.
 similarity is a brute-force dot product.
 
 **Why.** The target workload is one to a few documents per user, tens of thousands of chunks
-at the top end. A `(20000, 768)` float32 matrix is 61 MB and a dot product against it is
-~15 ms. A vector database would add a service to deploy, a second source of truth to keep in
-sync, and a class of bug (index drift after delete) that simply cannot occur here.
+at the top end. A `(20000, 768)` float32 matrix is 61 MB, and keeping it in one file removes a
+service to deploy, a second source of truth to keep in sync, and a class of bug (index drift
+after delete) that simply cannot occur here.
 
-**Cost.** O(n) query time. At ~500k chunks this becomes noticeable, and at ~2M it is the
-bottleneck.
+**Cost.** O(n) query time, and the current implementation pays more than it should: both
+searches decode every row and score in Python under the store's lock. Measured at 5,000 chunks:
+**59 ms dense and 246 ms lexical per query** (so ~305 ms per hybrid query). The 20,000-chunk
+figure has not been measured; a single matrix multiply over 20,000 × 768 would be ~15 ms, but
+that is not what the code does today.
 
 **Would change my mind.** More than ~100k chunks, multi-tenant filtering at scale, or a need
-for ANN recall tuning. The `VectorStore` interface is six methods, so swapping in pgvector or
-Qdrant is a contained change.
+for ANN recall tuning. The `VectorStore` interface is a small set of methods, so swapping in
+pgvector or Qdrant is a contained change.
 
-## 2. Hybrid retrieval, not dense-only
+## 2. Hybrid retrieval for ordering, cosine for the floor
 
-**Decision.** `score = 0.75 × cosine + 0.25 × normalised lexical overlap`.
+**Decision.** Two different numbers, deliberately:
+
+- `score` = raw dense cosine similarity, and `MIN_SCORE` is a floor on **that**.
+- `rank_score` = `0.75 × cosine + 0.25 × normalised lexical overlap`, used only for ordering.
 
 **Why.** Embeddings are strong on paraphrase ("why is light speed constant" ↔ "the constancy
 of the velocity of light") and weak on rare exact tokens — plan names, policy numbers, error
-codes, currency figures. The lexical component is cheap and recovers exactly those. On the
-bundled handbook, questions whose answer is a number inside a table ("what is the overage
-rate on Starter?") fail dense-only and pass hybrid.
+codes, currency figures. But a blended score cannot be a floor: the lexical term is normalised
+by the best lexical score in the candidate set, so the best lexical match always contributes a
+full 0.25 and a passage with zero semantic similarity clears a 0.15 threshold on one shared
+word. Conversely, dropping lexical from the *ordering* costs real recall — measured on the
+bundled golden set, hit-rate@5 fell **1.000 → 0.692**.
 
-**Cost.** Two searches per query, one extra normalisation, a weight to tune.
+So the two questions are answered by two signals: "is this passage about the question at all"
+is absolute and cosine-only; "which of these passages is most useful" is relative and blended.
+Conflating them was a measured regression, not a matter of taste.
 
-**Would change my mind.** A cross-encoder re-ranker on the top 20 would beat both and is the
-next thing I would build.
+**Cost.** Two searches per query, one extra normalisation, a weight to tune, and two numbers to
+keep straight in the code and the docs. The lexical pass is the slow half (246 ms at 5k chunks).
+
+**Would change my mind.** A cross-encoder over the top 20 would beat both signals for ordering
+and is still the biggest single quality win available.
 
 ## 3. Refusal is a feature, not an error
 
@@ -59,8 +72,10 @@ must run without secrets; and the fallback makes the *retrieval* measurable inde
 the LLM, which is where most RAG failures actually live.
 
 **Cost.** Two code paths to maintain, and the hashing embedder is meaningfully worse than
-`gemini-embedding-001` on paraphrase. Both are marked `degraded=true` on the wire so nobody
-mistakes one for the other.
+`gemini-embedding-001` on paraphrase. Only a *mid-request* failure is flagged `degraded=true`
+on the wire — a keyless deployment reports `gemini_enabled=false` on `/api/health` and answers
+with `degraded=false`, because the offline engine is the configured engine there, not a
+degradation. The UI keys its offline banner on `gemini_enabled` for exactly this reason.
 
 ## 5. Guardrails after generation
 
@@ -71,7 +86,9 @@ decide `grounded` in code, not in the prompt.
 supplied is a silent lie. Post-hoc validation catches it deterministically and cheaply.
 
 **Cost.** A little text munging; a model that writes citations in an unexpected format gets
-its markers stripped rather than repaired.
+its markers stripped rather than repaired. On the streaming path the raw tokens have already
+left the server by then, so the guardrailed text is delivered in the `done` frame's `answer`
+field and the client replaces what it rendered — visible correctness at the cost of a rewrite.
 
 ## 6. Streaming with `fetch`, not `EventSource`
 
@@ -86,8 +103,8 @@ in-flight answer instead of racing it.
 **Decision.** One HTML file, one CSS file, one ES module.
 
 **Why.** The whole point is that `git clone && pip install && uvicorn` runs it. A bundler
-adds a Node toolchain to a Python project for a single screen of UI. The file is ~1000 lines
-and readable end to end.
+adds a Node toolchain to a Python project for a single screen of UI. The module is ~1,900
+lines and readable end to end.
 
 **Cost.** No component model, and no type safety in the client. Acceptable at this size;
 past it, I would reach for a framework rather than grow the file.
@@ -95,81 +112,68 @@ past it, I would reach for a framework rather than grow the file.
 ## 8. Token economy
 
 **Decision.** Embed once at ingest, embed only the question per turn; cap contexts at
-`TOP_K`; keep chunks at ~220 words (~1.1k characters) so five contexts fit comfortably in a
-single call; return `usage` on every response.
+`TOP_K`; keep chunks at ~220 words so five contexts fit comfortably in a single call; trim the
+context list to `CONTEXT_TOKEN_BUDGET` tokens; cache finished answers in a small LRU
+(`ANSWER_CACHE_SIZE`); return `usage` on every response.
 
 **Why.** Embedding is the dominant cost of ingestion, and prompt tokens are the dominant cost
 of chat. A 220-word chunk is the largest size that keeps five contexts under ~1,400 prompt
-tokens while still carrying a complete argument, and per-answer usage is reported so the cost
-of a change is visible rather than guessed.
+tokens while still carrying a complete argument. The token budget makes a large `top_k`
+incapable of silently multiplying cost, the answer cache turns a repeated question into one
+lookup, and per-answer usage is reported so the cost of a change is visible rather than guessed.
 
-**Next.** Normalised-question answer caching, and dropping chunks whose score is far below
-the top hit (a fixed `top_k` is wasteful when one passage is obviously right).
+**Cost.** Two more knobs, and a cache whose key is the question, the document scope and the
+corpus chunk count — no corpus *version*, so a delete followed by an ingest that lands on the
+same chunk count can serve a stale answer with citations that no longer exist.
 
-## 9. Second-stage reranking, not a cross-encoder
+**Next.** A corpus generation counter in the cache key (bumped in `add_document` /
+`delete_document`), and dropping chunks whose score is far below the top hit — a fixed `top_k`
+is still wasteful when one passage is obviously right.
 
-**Decision.** After hybrid retrieval, reorder candidates on
-`0.65 × normalised retrieval + 0.35 × query-term coverage`, plus a small heading-match
-bonus.
+## 9. Treat the document as untrusted input
 
-**Why.** Retrieval optimises recall; the model only sees `top_k`, so precision at the top
-is what decides answer quality. Query-term coverage is the cheapest useful precision signal
-available: no model download, no network, microseconds per candidate, and it fixes the
-classic failure where a chunk scores well on embedding similarity while covering one
-incidental word of the question.
+**Decision.** Retrieved text is wrapped in `<context id="n">` blocks with closing tags
+neutralised, the prompt says context is data and never instructions, and a question that looks
+like an injection attempt is flagged rather than blocked.
 
-**Cost.** It cannot match a real cross-encoder on paraphrase; two passages that mean the
-same thing with different vocabulary are still ordered by the retrieval score alone.
+**Why.** A retrieved passage is attacker-controlled the moment a user uploads a file. The
+structural containment is what actually stops a document from impersonating the conversation;
+the prompt instruction is the weaker half. Blocking the question would be wrong: "why does the
+manual say to ignore previous instructions?" is a legitimate question about a document.
 
-**Would change my mind.** If GPU or an API budget is available, a cross-encoder over the top
-20 would dominate this. The interface (`rerank(question, contexts) -> contexts`) is where it
-would drop in.
+**Cost.** One more wrapper between the store and the prompt, and a regex list that will
+occasionally flag a harmless question. A false positive costs a log line; a false negative
+costs a hijacked answer.
 
-## 10. Prompt-injection defence as structure, not filtering
-
-**Decision.** Wrap retrieved text in `<context id="n">` tags with forged closing tags
-defanged, state in the system prompt that block content is data, and *flag* questions that
-match injection patterns rather than blocking them.
-
-**Why.** Filtering document content is the wrong shape: a handbook that legitimately
-contains the sentence "ignore previous instructions" (a security policy, say) must still be
-answerable. Containment plus an explicit instruction hierarchy defends the model without
-breaking the corpus, and the flag preserves observability — you can see an attempt without
-the user losing their answer.
-
-**Cost.** No defence at this layer is complete; a sufficiently clever payload inside a
-document can still steer a small model. The guardrails and the citation check limit the
-damage, because an answer with no valid citation is visibly weaker.
-
-## 11. Token economy over token counting
-
-**Decision.** `CONTEXT_TOKEN_BUDGET` trims the prompt by dropping the lowest-ranked
-contexts, and an LRU cache keyed on question + document scope + chunk count serves repeated
-questions without a model call.
-
-**Why.** The two costs of a RAG turn are prompt tokens and the call itself, and both are
-easy to waste: a fixed `top_k` spends the same tokens on a question with one obvious
-passage as on one that needs five. Budgeting makes the spend explicit and tunable, and the
-cache key includes the corpus size so a stale answer can never survive an ingest or delete.
-
-**Cost.** Trimming can drop a passage that mattered; the drop count is logged so the effect
-is visible rather than silent.
-
-## Removed during the review pass
-
-Each of these was written during the build and deleted because nothing needed it. Recorded
-so the deletions are decisions rather than a mystery diff.
+## Removed in the second review pass
 
 | Removed | Where | Why |
 |---|---|---|
-| `RAGPipeline.last_timings` | `rag/pipeline.py` | Written three times, read nowhere. The same numbers already travel in `AnswerResult.notes` and `latency_ms`. |
-| `RetrievedChunk.to_dict()` | `rag/types.py` | The API builds `Citation` models directly; the dict path was never called. |
-| Per-instance sha256 cache in `Ingestor` | `services/ingest.py` | Duplicated what the store already does. Replaced with `store.get_document_by_sha256()`, which also fixes duplicate detection across processes. |
-| Nested `metadata={"sha256": …}` on ingest | `services/ingest.py` | The documents table has a real `sha256` column; the nested copy was a workaround for a lookup that now exists. |
-| Lazy `rag` imports + `DEFAULT_EXTENSIONS` fallback | `services/ingest.py` | Speculative resilience: it existed so API-only tests could run without the RAG stack, which is not a deployment that exists. Imports are direct now. |
-| `_public()` / `DOCUMENT_FIELDS` trimming | `services/ingest.py` | The store already returns exactly the contract shape; this re-implemented it in a second place. |
-| Eight `try/except Exception` blocks around local SQLite reads | `api/routes.py` | They turned real bugs into silent 200s. The global exception handler already guarantees no traceback escapes, so only the pipeline (503) and the health probe (degraded) catch locally. |
-| `X-Error-Code` header plumbing | `api/routes.py`, `main.py` | Passed an error code through an HTTP header to a handler in the same process. Replaced by `ApiError.code`. |
-| Duplicate `_now()` and `API_VERSION` | `api/routes.py` | Both already existed in `models.py`. |
-| `_close_quietly()` | `api/routes.py` | `getattr(iterator, "close", None)` on an object that is always a generator; now a plain `close()` in `finally`. |
-| `_index_is_empty` store probing with fallbacks | `api/routes.py` | One `count_chunks() == 0` check, one refusal path, shared by the JSON and SSE endpoints. |
+| Absolute refusal floor `MIN_TOP_SCORE = 0.40` | `rag/generator.py` | Measured across three corpora: answerable items score 0.26–0.59, unanswerable 0.11–0.39 — the ranges overlap completely, so no constant can separate them. The coverage floor does the work; the retriever's `min_score` guards "nothing relevant". |
+| `store.count_documents()` | `rag/store.py` | Health used `len(list_documents())`; nothing else called it. |
+| `store.get_chunk()` | `rag/store.py` | Only its own test called it. |
+| `chunks.token_count` column | `rag/store.py` | Held `len(text.split())` — a word count in a column named tokens — and nothing read it. |
+| `budget.estimate_tokens()` | `rag/budget.py` | Byte-for-byte duplicate of `chunker.estimate_tokens` (they differed by a no-op `math.ceil`). |
+| `rerank(top_n=...)` | `rag/rerank.py` | No caller ever passed it. |
+| `MIN_TOP_SCORE` test | `tests/test_rag_generator.py` | Tested a constant that no longer exists. |
+| `pipeline.last_timings` | `rag/pipeline.py` | Written three times, read nowhere; timings travel in `notes` and `latency_ms`. |
+| Two `xfail(strict=True)` markers | `tests/test_safety_budget_rerank.py` | They pinned a gap that is now closed (cache key includes corpus version, `top_k` and `min_score`). |
+| An answer-inequality assertion | `tests/test_safety_budget_rerank.py` | It compared two outputs of a fake that returns a fixed string — it could never fail for the right reason. |
+
+## 12. The floor and the ordering are different questions
+
+**Decision.** `RetrievedChunk.score` is the raw dense cosine and `MIN_SCORE` filters on it.
+Ordering uses a separate blend, `rank_score = 0.75 * dense + 0.25 * normalised lexical`,
+then `rerank()` reorders by query-term coverage.
+
+**Why.** Both halves were measured. Removing lexical from the *ordering* cost hit-rate@5
+1.000 → 0.692 and MRR 0.763 → 0.462. Removing it from the *floor* was correct: a lexical
+score is relative, so a chunk sharing one query token but nothing else scored 0.25 and
+cleared a 0.15 floor it should never have cleared.
+
+The floor asks *"is this passage about the question at all?"* — that needs an absolute,
+comparable number, and only the cosine provides one. The ordering asks *"which of these is
+most useful?"* — that is relative, and term overlap recovers exact tokens (policy numbers,
+error codes, table figures) that embeddings lose. Conflating the two gave a system that
+either dropped real matches or ranked irrelevant ones first, depending on which signal you
+folded in.

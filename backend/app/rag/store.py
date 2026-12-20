@@ -10,6 +10,10 @@ re-entrant lock that serialises access. Writes are always locked; the same
 lock covers reads because a connection shared between threads is not safe for
 interleaved cursors, and at this scale the lock is free.
 
+Retrieval never holds that lock while it scores: a per-corpus-version snapshot
+(the dense matrix, the chunk metadata and the lexical postings) is built once
+outside the lock and reused until :meth:`VectorStore.corpus_version` changes.
+
 Vectors are stored as raw ``float32`` BLOBs - 4 bytes per dimension, no JSON
 overhead - and similarity is brute-force cosine over the candidate set with
 numpy, which is exact and more than fast enough for a document QA workload.
@@ -19,10 +23,12 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import sqlite3
 import threading
 import uuid
-from collections.abc import Iterable
+from collections import Counter
+from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,8 +40,6 @@ from .types import Chunk, RetrievedChunk
 logger = logging.getLogger(__name__)
 
 __all__ = ["VectorStore"]
-
-_TOKEN_RE_DOC = "abcdefghijklmnopqrstuvwxyz0123456789"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -49,7 +53,8 @@ CREATE TABLE IF NOT EXISTS documents (
     created_at   TEXT NOT NULL,
     source       TEXT NOT NULL DEFAULT 'upload',
     status       TEXT NOT NULL DEFAULT 'ready',
-    sha256       TEXT
+    sha256       TEXT,
+    stored_path  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS chunks (
@@ -59,12 +64,18 @@ CREATE TABLE IF NOT EXISTS chunks (
     page         INTEGER,
     heading      TEXT,
     text         TEXT NOT NULL,
-    token_count  INTEGER NOT NULL DEFAULT 0,
     vector       BLOB NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_chunks_document_id ON chunks(document_id);
 CREATE INDEX IF NOT EXISTS idx_chunks_document_ordinal ON chunks(document_id, ordinal);
+
+CREATE TABLE IF NOT EXISTS corpus_generation (
+    id          INTEGER PRIMARY KEY CHECK (id = 1),
+    generation  INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT OR IGNORE INTO corpus_generation (id, generation) VALUES (1, 0);
 
 CREATE TABLE IF NOT EXISTS conversations (
     id          TEXT PRIMARY KEY,
@@ -95,6 +106,13 @@ CREATE TABLE IF NOT EXISTS feedback (
 CREATE INDEX IF NOT EXISTS idx_feedback_message ON feedback(message_id);
 """
 
+#: Duplicate-upload protection. Partial, so the many documents ingested without
+#: a hash (samples, CLI imports of the same file twice) are unaffected.
+_UNIQUE_SHA_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_sha256 "
+    "ON documents(sha256) WHERE sha256 IS NOT NULL"
+)
+
 _DOCUMENT_COLUMNS = (
     "id",
     "filename",
@@ -108,19 +126,27 @@ _DOCUMENT_COLUMNS = (
     "status",
 )
 
-_CHUNK_SELECT = """
-SELECT c.id            AS id,
+_CHUNK_COLUMNS = """
+       c.id            AS id,
        c.document_id   AS document_id,
        c.ordinal       AS ordinal,
        c.page          AS page,
        c.heading       AS heading,
        c.text          AS text,
-       c.token_count   AS token_count,
-       c.vector        AS vector,
        d.title         AS document_title
+"""
+
+_CHUNK_SELECT = f"""
+SELECT {_CHUNK_COLUMNS},
+       c.vector        AS vector
   FROM chunks c
   JOIN documents d ON d.id = c.document_id
 """
+
+#: The lexical tokeniser: runs of lower-case letters and digits. It must stay
+#: identical to the hashing embedder's tokeniser, or the dense and lexical
+#: sides of a hybrid query would be looking at different words.
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 def _utc_now() -> str:
@@ -146,18 +172,7 @@ def _as_int(value: Any, default: int = 0) -> int:
 
 def _tokenise(text: str) -> list[str]:
     """Lowercase alphanumeric tokens - identical to the hashing embedder's."""
-    lowered = (text or "").lower()
-    token: list[str] = []
-    tokens: list[str] = []
-    for char in lowered:
-        if char in _TOKEN_RE_DOC:
-            token.append(char)
-        elif token:
-            tokens.append("".join(token))
-            token = []
-    if token:
-        tokens.append("".join(token))
-    return tokens
+    return _TOKEN_RE.findall((text or "").lower())
 
 
 def _encode_vector(vector: Iterable[float]) -> bytes:
@@ -170,8 +185,103 @@ def _decode_vector(blob: bytes | memoryview | None) -> np.ndarray:
     return np.frombuffer(bytes(blob), dtype=np.float32)
 
 
+class _CorpusIndex:
+    """One immutable snapshot of the whole corpus, reused until it changes.
+
+    Holds the chunk metadata (never the raw BLOBs), one ``(N, dim)`` dense
+    matrix and the lexical postings, so a query costs one matrix-vector product
+    and one posting-list walk instead of N BLOB decodes and N Python loops.
+    """
+
+    __slots__ = ("document_ids", "matrix", "norms", "ordinals", "postings", "rows", "version")
+
+    def __init__(self, version: int, rows: list[Any]) -> None:
+        self.version = version
+        #: Chunk metadata (never the raw BLOBs), in ``(document_id, ordinal)`` order.
+        self.rows = [VectorStore._chunk_row_dict(row) for row in rows]
+        self.document_ids = [row["document_id"] for row in self.rows]
+        self.ordinals = np.fromiter(
+            (row["ordinal"] for row in self.rows), dtype=np.int64, count=len(self.rows)
+        )
+        self.matrix = _stack(row["vector"] for row in rows)
+        self.norms = np.linalg.norm(self.matrix, axis=1) if self.matrix.size else np.zeros(0)
+        self.postings = _postings(self.rows)
+
+    def __len__(self) -> int:
+        return len(self.rows)
+
+    def scope_mask(self, document_ids: Sequence[str] | None) -> np.ndarray:
+        """Boolean mask of the rows that belong to ``document_ids`` (all if None)."""
+        if not document_ids:
+            return np.ones(len(self.rows), dtype=bool)
+        wanted = {_as_text(document_id) for document_id in document_ids}
+        return np.fromiter(
+            (document_id in wanted for document_id in self.document_ids),
+            dtype=bool,
+            count=len(self.rows),
+        )
+
+    def dense_scores(self, query: np.ndarray) -> np.ndarray:
+        """Cosine similarity of every row against a unit-norm ``query``."""
+        matrix = _fit_columns(self.matrix, query.size)
+        norms = self.norms if matrix is self.matrix else np.linalg.norm(matrix, axis=1)
+        live = norms > 0
+        safe = np.where(live, norms, 1.0).astype(np.float32)
+        scores = (matrix @ query.astype(np.float32)) / safe
+        # A zero vector has no direction: it can never match, and it must not
+        # be reported as a 0.0 similarity either.
+        return np.where(live, scores, -np.inf).astype(np.float32)
+
+
+def _stack(blobs: Iterable[bytes | memoryview | None]) -> np.ndarray:
+    """Decode stored vectors into one ``(N, dim)`` matrix (zero-padded to the max dim)."""
+    vectors = [_decode_vector(blob) for blob in blobs]
+    dim = max((vector.size for vector in vectors), default=0)
+    matrix = np.zeros((len(vectors), dim), dtype=np.float32)
+    for index, vector in enumerate(vectors):
+        matrix[index, : vector.size] = vector
+    return matrix
+
+
+def _fit_columns(matrix: np.ndarray, dim: int) -> np.ndarray:
+    """Truncate or zero-pad a matrix to ``dim`` columns (dimension migration)."""
+    current = matrix.shape[1]
+    if current == dim:
+        return matrix
+    if current > dim:
+        return matrix[:, :dim]
+    padded = np.zeros((matrix.shape[0], dim), dtype=np.float32)
+    padded[:, :current] = matrix
+    return padded
+
+
+def _postings(rows: list[dict]) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+    """Inverted index: term -> (row positions, term frequency), positions ascending."""
+    inverted: dict[str, dict[int, int]] = {}
+    for position, row in enumerate(rows):
+        for token, frequency in Counter(_tokenise(row.get("text", ""))).items():
+            inverted.setdefault(token, {})[position] = frequency
+    return {
+        term: (
+            np.fromiter(positions.keys(), dtype=np.int64, count=len(positions)),
+            np.fromiter(positions.values(), dtype=np.float64, count=len(positions)),
+        )
+        for term, positions in inverted.items()
+    }
+
+
+def _rank(corpus: _CorpusIndex, candidates: np.ndarray, scores: np.ndarray) -> np.ndarray:
+    """Candidate row positions by descending score, ties broken by ``ordinal``."""
+    return candidates[np.lexsort((corpus.ordinals[candidates], -scores))]
+
+
 class VectorStore:
     """Persistence + similarity search for the whole RAG engine."""
+
+    #: Directory that ``stored_path`` values are allowed to live in. Set by the
+    #: ingestor (the component that writes those files); when it is ``None``
+    #: nothing is ever unlinked.
+    upload_dir: Path | None = None
 
     def __init__(self, db_path: Path | str) -> None:
         raw_path = str(db_path)
@@ -181,6 +291,8 @@ class VectorStore:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
 
         self._lock = threading.RLock()
+        self._index_lock = threading.Lock()
+        self._index: _CorpusIndex | None = None
         self._conn = sqlite3.connect(
             ":memory:" if self._in_memory else str(self.db_path),
             check_same_thread=False,
@@ -203,6 +315,28 @@ class VectorStore:
         """Create tables and indexes if they do not exist (idempotent)."""
         with self._lock, self._conn:  # single transaction
             self._conn.executescript(_SCHEMA)
+        self._migrate()
+        try:
+            with self._lock, self._conn:
+                self._conn.execute(_UNIQUE_SHA_INDEX)
+        except sqlite3.IntegrityError:
+            # A database written before the index existed can already hold
+            # duplicates; creating the index would fail. Keep serving and say so.
+            logger.warning(
+                "documents.sha256 already contains duplicates: duplicate-upload "
+                "protection is inactive until they are removed"
+            )
+
+    def _migrate(self) -> None:
+        """Add the columns a database written by an older version is missing."""
+        with self._lock:
+            columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(documents)").fetchall()
+            }
+        if "stored_path" not in columns:
+            with self._lock, self._conn:
+                self._conn.execute("ALTER TABLE documents ADD COLUMN stored_path TEXT")
 
     def close(self) -> None:
         """Close the underlying connection."""
@@ -213,6 +347,32 @@ class VectorStore:
                 logger.debug("error closing store: %s", exc)
 
     # ------------------------------------------------------------------ #
+    # corpus version
+    # ------------------------------------------------------------------ #
+    def corpus_version(self) -> int:
+        """Monotonically increasing counter bumped by every add and delete.
+
+        Any cache keyed on the corpus (the answer cache, the retrieval index)
+        can be validated against this instead of a row count, which cannot tell
+        "deleted A and added B" from "nothing happened".
+        """
+        with self._lock:
+            return self._read_generation()
+
+    def _read_generation(self) -> int:
+        """Read the counter. The caller must hold ``self._lock``."""
+        row = self._conn.execute(
+            "SELECT generation FROM corpus_generation WHERE id = 1"
+        ).fetchone()
+        return int(row["generation"]) if row else 0
+
+    def _bump_generation(self) -> None:
+        """Bump the counter. The caller must hold ``self._lock`` and a transaction."""
+        self._conn.execute(
+            "UPDATE corpus_generation SET generation = generation + 1 WHERE id = 1"
+        )
+
+    # ------------------------------------------------------------------ #
     # documents + chunks
     # ------------------------------------------------------------------ #
     def add_document(
@@ -221,7 +381,12 @@ class VectorStore:
         chunks: list[Chunk],
         vectors: list[list[float]],
     ) -> str:
-        """Insert a document with its chunks and vectors; returns the document id."""
+        """Insert a document with its chunks and vectors; returns the document id.
+
+        Raises :class:`sqlite3.IntegrityError` when ``meta["sha256"]`` is already
+        present (the transaction is rolled back): the caller decides what a
+        duplicate means, this method never guesses.
+        """
         if len(chunks) != len(vectors):
             raise ValueError(
                 f"chunks ({len(chunks)}) and vectors ({len(vectors)}) must be the same length"
@@ -243,6 +408,7 @@ class VectorStore:
             _as_text(meta.get("source"), "upload"),
             _as_text(meta.get("status"), "ready"),
             meta.get("sha256"),
+            _as_text(meta.get("stored_path")) or None,
         )
 
         chunk_rows: list[tuple[Any, ...]] = []
@@ -258,7 +424,6 @@ class VectorStore:
                     chunk.page,
                     chunk.heading,
                     chunk.text,
-                    max(1, len(chunk.text.split())),
                     _encode_vector(vector),
                 )
             )
@@ -268,19 +433,20 @@ class VectorStore:
                 """
                     INSERT INTO documents
                         (id, filename, title, mime, size_bytes, pages, chunk_count,
-                         created_at, source, status, sha256)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                         created_at, source, status, sha256, stored_path)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                 document_row,
             )
             self._conn.executemany(
                 """
                     INSERT INTO chunks
-                        (id, document_id, ordinal, page, heading, text, token_count, vector)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                        (id, document_id, ordinal, page, heading, text, vector)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
                     """,
                 chunk_rows,
             )
+            self._bump_generation()
         logger.info(
             "stored document %s (%s) with %d chunks",
             document_id,
@@ -317,55 +483,44 @@ class VectorStore:
         return self._document_dict(row) if row else None
 
     def delete_document(self, document_id: str) -> bool:
-        """Delete a document and (via FK cascade) all of its chunks."""
+        """Delete a document, its chunks and the upload file it was read from."""
         with self._lock, self._conn:
-            cursor = self._conn.execute(
-                "DELETE FROM documents WHERE id = ?", (_as_text(document_id),)
-            )
-            deleted = cursor.rowcount > 0
-        if deleted:
-            logger.info("deleted document %s", document_id)
-        return deleted
+            row = self._conn.execute(
+                "SELECT stored_path FROM documents WHERE id = ?",
+                (_as_text(document_id),),
+            ).fetchone()
+            if row is None:
+                return False
+            self._conn.execute("DELETE FROM documents WHERE id = ?", (_as_text(document_id),))
+            self._bump_generation()
+        stored_path = row["stored_path"]
+        logger.info("deleted document %s", document_id)
+        # After the commit: a file that cannot be removed is a leak, not a
+        # reason to keep the row.
+        self._unlink_stored(stored_path)
+        return True
+
+    def _unlink_stored(self, stored_path: str | None) -> None:
+        """Remove an upload file, but only if it really lives under ``upload_dir``."""
+        if not stored_path or self.upload_dir is None:
+            return
+        root = Path(self.upload_dir).resolve()
+        target = Path(stored_path).resolve()
+        if target == root or not target.is_relative_to(root):
+            logger.warning("refusing to delete %s: outside the upload directory", stored_path)
+            return
+        try:
+            target.unlink()
+        except FileNotFoundError:
+            logger.debug("stored upload %s was already gone", target)
+        except OSError:
+            logger.warning("could not remove stored upload %s", target, exc_info=True)
 
     def count_chunks(self) -> int:
         """Total number of chunks in the index."""
         with self._lock:
             row = self._conn.execute("SELECT COUNT(*) AS n FROM chunks").fetchone()
         return int(row["n"]) if row else 0
-
-    def count_documents(self) -> int:
-        """Total number of documents."""
-        with self._lock:
-            row = self._conn.execute("SELECT COUNT(*) AS n FROM documents").fetchone()
-        return int(row["n"]) if row else 0
-
-    def get_chunk(self, chunk_id: str) -> dict | None:
-        """One chunk (without its vector) by id, or ``None``."""
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT c.id AS id, c.document_id AS document_id, c.ordinal AS ordinal,
-                       c.page AS page, c.heading AS heading, c.text AS text,
-                       c.token_count AS token_count, d.title AS document_title
-                  FROM chunks c
-                  JOIN documents d ON d.id = c.document_id
-                 WHERE c.id = ?
-                """,
-                (_as_text(chunk_id),),
-            ).fetchone()
-        if row is None:
-            return None
-        return {
-            "id": row["id"],
-            "chunk_id": row["id"],
-            "document_id": row["document_id"],
-            "document_title": row["document_title"],
-            "ordinal": int(row["ordinal"]),
-            "page": row["page"],
-            "heading": row["heading"],
-            "text": row["text"],
-            "token_count": int(row["token_count"]),
-        }
 
     def all_chunks(self, document_ids: list[str] | None = None) -> list[dict]:
         """Every chunk, optionally restricted to some documents, with vectors."""
@@ -402,26 +557,24 @@ class VectorStore:
             return []
         query = query / query_norm
 
-        rows = self.all_chunks(document_ids)
-        if not rows:
+        corpus = self._corpus()
+        if not len(corpus):
             return []
 
-        scored: list[tuple[float, dict]] = []
-        for row in rows:
-            candidate = _decode_vector(row.get("vector"))
-            if candidate.size != query.size:
-                candidate = _fit(candidate, query.size)
-            candidate_norm = float(np.linalg.norm(candidate))
-            if candidate_norm == 0.0:
-                continue
-            score = float(np.dot(candidate / candidate_norm, query))
-            if score >= min_score:
-                scored.append((score, row))
-
-        scored.sort(key=lambda item: (-item[0], item[1]["ordinal"]))
+        scores = corpus.dense_scores(query)
+        mask = corpus.scope_mask(document_ids)
+        scores = np.where(mask, scores, -np.inf)
+        candidates = np.flatnonzero((scores >= min_score) & np.isfinite(scores))
+        if not candidates.size:
+            return []
+        ordered = _rank(corpus, candidates, scores[candidates])[:top_k]
         return [
-            self._to_retrieved(row, score=score, dense_score=score)
-            for score, row in scored[:top_k]
+            self._to_retrieved(
+                corpus.rows[position],
+                score=float(scores[position]),
+                dense_score=float(scores[position]),
+            )
+            for position in ordered
         ]
 
     def keyword_search(
@@ -437,47 +590,76 @@ class VectorStore:
         if not query_terms:
             return []
 
-        rows = self.all_chunks(document_ids)
-        if not rows:
+        corpus = self._corpus()
+        total = len(corpus)
+        if not total:
             return []
 
-        token_counts: list[dict[str, int]] = []
-        for row in rows:
-            counts: dict[str, int] = {}
-            for token in _tokenise(row.get("text", "")):
-                counts[token] = counts.get(token, 0) + 1
-            token_counts.append(counts)
+        mask = corpus.scope_mask(document_ids)
+        in_scope = int(mask.sum())
+        if not in_scope:
+            return []
 
-        total = len(rows)
-        document_frequency: dict[str, int] = {}
+        weights: dict[str, float] = {}
         for term in query_terms:
-            document_frequency[term] = sum(1 for counts in token_counts if term in counts)
-
-        weights = {
-            term: _idf(document_frequency[term], total) for term in query_terms
-        }
+            postings = corpus.postings.get(term)
+            if postings is None:
+                continue
+            document_frequency = int(mask[postings[0]].sum())
+            if document_frequency:
+                weights[term] = _idf(document_frequency, in_scope)
         weight_total = sum(weights.values())
         if weight_total <= 0:
             return []
 
-        scored: list[tuple[float, dict]] = []
-        for row, counts in zip(rows, token_counts, strict=True):
-            matched = 0.0
-            for term in query_terms:
-                frequency = counts.get(term, 0)
-                if frequency:
-                    # sublinear tf: a term repeated 10x is not 10x as relevant
-                    matched += weights[term] * min(1.0, 1.0 + np.log1p(frequency) / 4.0)
-            if matched <= 0.0:
+        matched = np.zeros(total, dtype=np.float64)
+        for term in query_terms:
+            weight = weights.get(term)
+            if weight is None:
                 continue
-            score = min(1.0, matched / weight_total)
-            scored.append((score, row))
+            positions, frequencies = corpus.postings[term]
+            keep = mask[positions]
+            if not keep.any():
+                continue
+            # sublinear tf: a term repeated 10x is not 10x as relevant
+            matched[positions[keep]] += weight * np.minimum(
+                1.0, 1.0 + np.log1p(frequencies[keep]) / 4.0
+            )
 
-        scored.sort(key=lambda item: (-item[0], item[1]["ordinal"]))
+        candidates = np.flatnonzero(matched > 0.0)
+        if not candidates.size:
+            return []
+        scores = np.minimum(1.0, matched[candidates] / weight_total)
+        ordered = _rank(corpus, candidates, scores)[:top_k]
         return [
-            self._to_retrieved(row, score=score, lexical_score=score)
-            for score, row in scored[:top_k]
+            self._to_retrieved(
+                corpus.rows[position],
+                score=float(np.minimum(1.0, matched[position] / weight_total)),
+                lexical_score=float(np.minimum(1.0, matched[position] / weight_total)),
+            )
+            for position in ordered
         ]
+
+    # ------------------------------------------------------------------ #
+    # retrieval index
+    # ------------------------------------------------------------------ #
+    def _corpus(self) -> _CorpusIndex:
+        """The cached corpus snapshot, rebuilt only when the version moves."""
+        cached = self._index
+        if cached is not None:
+            with self._lock:
+                if self._read_generation() == cached.version:
+                    return cached
+
+        with self._lock:  # fetch only; scoring happens outside the lock
+            version = self._read_generation()
+            rows = self._conn.execute(
+                _CHUNK_SELECT + " ORDER BY c.document_id, c.ordinal"
+            ).fetchall()
+        index = _CorpusIndex(version, rows)
+        with self._index_lock:
+            self._index = index
+        return index
 
     # ------------------------------------------------------------------ #
     # conversations
@@ -487,11 +669,16 @@ class VectorStore:
         conversation_id = _new_id()
         now = _utc_now()
         with self._lock, self._conn:
-                self._conn.execute(
-                    "INSERT INTO conversations (id, title, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?)",
-                    (conversation_id, _as_text(title, "New conversation") or "New conversation", now, now),
-                )
+            self._conn.execute(
+                "INSERT INTO conversations (id, title, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?)",
+                (
+                    conversation_id,
+                    _as_text(title, "New conversation") or "New conversation",
+                    now,
+                    now,
+                ),
+            )
         return conversation_id
 
     def list_conversations(self) -> list[dict]:
@@ -569,7 +756,14 @@ class VectorStore:
                         (id, conversation_id, role, content, citations, created_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (message_id, _as_text(conversation_id), _as_text(role, "user"), content or "", payload, now),
+                    (
+                        message_id,
+                        _as_text(conversation_id),
+                        _as_text(role, "user"),
+                        content or "",
+                        payload,
+                        now,
+                    ),
                 )
                 self._conn.execute(
                     "UPDATE conversations SET updated_at = ? WHERE id = ?",
@@ -632,7 +826,6 @@ class VectorStore:
             "page": row["page"],
             "heading": row["heading"],
             "text": row["text"],
-            "token_count": int(row["token_count"]),
         }
         if include_vector:
             data["vector"] = row["vector"]
@@ -674,18 +867,6 @@ class VectorStore:
             "citations": citations,
             "created_at": row["created_at"],
         }
-
-
-def _fit(vector: np.ndarray, dim: int) -> np.ndarray:
-    """Truncate or zero-pad a stored vector to ``dim`` (dimension migration)."""
-    flat = np.asarray(vector, dtype=np.float32).ravel()
-    if flat.size == dim:
-        return flat
-    if flat.size > dim:
-        return flat[:dim].copy()
-    padded = np.zeros(dim, dtype=np.float32)
-    padded[: flat.size] = flat
-    return padded
 
 
 def _idf(document_frequency: int, total: int) -> float:

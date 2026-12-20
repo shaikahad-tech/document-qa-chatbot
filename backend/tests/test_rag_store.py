@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -104,23 +106,15 @@ def test_list_documents_is_newest_first(tmp_path: Path) -> None:
     assert titles == ["New", "Old"]
 
 
-def test_count_chunks_and_get_chunk(tmp_path: Path) -> None:
+def test_count_chunks(tmp_path: Path) -> None:
     store = _store(tmp_path)
-    document_id = _add(
+    _add(
         store,
         ["first chunk text", "second chunk text"],
         [_unit(1, 0, 0, 0), _unit(0, 1, 0, 0)],
     )
     assert store.count_chunks() == 2
-    assert store.count_documents() == 1
-
-    chunk_id = store.all_chunks()[1]["id"]
-    chunk = store.get_chunk(chunk_id)
-    assert chunk is not None
-    assert chunk["document_id"] == document_id
-    assert chunk["text"] == "second chunk text"
-    assert chunk["ordinal"] == 1
-    assert store.get_chunk("does-not-exist") is None
+    assert len(store.list_documents()) == 1
 
 
 def test_vectors_are_stored_as_float32_blobs(tmp_path: Path) -> None:
@@ -274,7 +268,8 @@ def test_delete_document_cascades_to_chunks(tmp_path: Path) -> None:
 
     assert store.count_chunks() == 0
     assert store.get_document(document_id) is None
-    assert all(store.get_chunk(chunk_id) is None for chunk_id in chunk_ids)
+    assert [chunk["id"] for chunk in store.all_chunks()] == []
+    assert len(chunk_ids) == 2
     assert store.search(_unit(1, 0, 0, 0)) == []
 
 
@@ -395,6 +390,454 @@ def test_concurrent_writes_are_serialised(tmp_path: Path) -> None:
         thread.join()
 
     assert errors == []
-    assert store.count_documents() == 8
+    assert len(store.list_documents()) == 8
     assert store.count_chunks() == 8
     assert len(store.search(_unit(1.0, 0.0), top_k=10)) == 8
+
+
+# --------------------------------------------------------------------------- #
+# corpus version (cache invalidation)
+# --------------------------------------------------------------------------- #
+def test_corpus_version_bumps_on_add_and_on_delete(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    start = store.corpus_version()
+
+    document_id = _add(store, ["alpha"], [_unit(1, 0, 0, 0)])
+    after_add = store.corpus_version()
+    assert after_add > start
+
+    assert store.delete_document(document_id) is True
+    assert store.corpus_version() > after_add
+
+
+def test_corpus_version_bumps_on_a_delete_alone(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    document_id = _add(store, ["alpha"], [_unit(1, 0)])
+    version = store.corpus_version()
+
+    store.delete_document(document_id)
+
+    assert store.corpus_version() > version
+
+
+def test_corpus_version_tells_a_swap_apart_from_no_change(tmp_path: Path) -> None:
+    """The bug the chunk count could not see: delete A, ingest B, same size."""
+    store = _store(tmp_path)
+    first = _add(store, ["alpha one", "alpha two"], [_unit(1, 0), _unit(1, 0)], title="A")
+    before = store.corpus_version()
+
+    store.delete_document(first)
+    _add(store, ["beta one", "beta two"], [_unit(0, 1), _unit(0, 1)], title="B")
+
+    assert store.count_chunks() == 2  # identical size...
+    assert store.corpus_version() != before  # ...different corpus
+
+
+def test_corpus_version_is_persisted_across_reopens(tmp_path: Path) -> None:
+    path = tmp_path / "versioned.sqlite3"
+    first = VectorStore(path)
+    _add(first, ["alpha"], [_unit(1, 0)])
+    version = first.corpus_version()
+    first.close()
+
+    second = VectorStore(path)
+    assert second.corpus_version() == version
+    _add(second, ["beta"], [_unit(0, 1)])
+    assert second.corpus_version() > version
+    second.close()
+
+
+def test_failed_insert_does_not_bump_the_corpus_version(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.add_document({"title": "A", "sha256": "same"}, _chunks(["one"]), [_unit(1, 0)])
+    version = store.corpus_version()
+
+    with pytest.raises(sqlite3.IntegrityError):
+        store.add_document({"title": "B", "sha256": "same"}, _chunks(["two"]), [_unit(0, 1)])
+
+    assert store.corpus_version() == version
+    assert store.count_chunks() == 1
+    assert [document["title"] for document in store.list_documents()] == ["A"]
+
+
+def test_deleting_an_unknown_document_does_not_bump_the_version(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _add(store, ["alpha"], [_unit(1, 0)])
+    version = store.corpus_version()
+
+    assert store.delete_document("missing") is False
+    assert store.corpus_version() == version
+
+
+# --------------------------------------------------------------------------- #
+# duplicate detection (unique index)
+# --------------------------------------------------------------------------- #
+def test_sha256_is_unique_across_documents(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.add_document({"title": "A", "sha256": "abc"}, _chunks(["one"]), [_unit(1, 0)])
+
+    with pytest.raises(sqlite3.IntegrityError):
+        store.add_document({"title": "B", "sha256": "abc"}, _chunks(["two"]), [_unit(0, 1)])
+
+    assert len(store.list_documents()) == 1
+
+
+def test_documents_without_a_sha256_are_not_constrained(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _add(store, ["one"], [_unit(1, 0)], title="A")
+    _add(store, ["two"], [_unit(0, 1)], title="B")
+    assert len(store.list_documents()) == 2
+
+
+# --------------------------------------------------------------------------- #
+# upload files are removed with the document
+# --------------------------------------------------------------------------- #
+def test_delete_document_removes_its_stored_upload(tmp_path: Path) -> None:
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    blob = uploads / "abc123.txt"
+    blob.write_text("hello", encoding="utf-8")
+
+    store = _store(tmp_path)
+    store.upload_dir = uploads
+    document_id = store.add_document(
+        {"title": "Uploaded", "stored_path": str(blob)},
+        _chunks(["hello"]),
+        [_unit(1, 0)],
+    )
+
+    assert store.delete_document(document_id) is True
+    assert not blob.exists()
+
+
+def test_delete_document_never_deletes_outside_the_upload_dir(tmp_path: Path) -> None:
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    outside = tmp_path / "important.txt"
+    outside.write_text("keep me", encoding="utf-8")
+
+    store = _store(tmp_path)
+    store.upload_dir = uploads
+    document_id = store.add_document(
+        {"title": "Imported", "stored_path": str(outside)},
+        _chunks(["keep me"]),
+        [_unit(1, 0)],
+    )
+
+    assert store.delete_document(document_id) is True
+    assert outside.exists()
+
+
+def test_delete_document_survives_a_missing_upload(tmp_path: Path) -> None:
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+
+    store = _store(tmp_path)
+    store.upload_dir = uploads
+    document_id = store.add_document(
+        {"title": "Gone", "stored_path": str(uploads / "never-written.txt")},
+        _chunks(["text"]),
+        [_unit(1, 0)],
+    )
+
+    assert store.delete_document(document_id) is True
+
+
+def test_delete_without_a_registered_upload_dir_keeps_the_file(tmp_path: Path) -> None:
+    uploads = tmp_path / "uploads"
+    uploads.mkdir()
+    blob = uploads / "kept.txt"
+    blob.write_text("hello", encoding="utf-8")
+
+    store = _store(tmp_path)  # upload_dir never set: nothing may be unlinked
+    document_id = store.add_document(
+        {"title": "A", "stored_path": str(blob)},
+        _chunks(["hello"]),
+        [_unit(1, 0)],
+    )
+
+    assert store.delete_document(document_id) is True
+    assert blob.exists()
+
+
+# --------------------------------------------------------------------------- #
+# fast retrieval must agree with the per-chunk loop it replaced
+# --------------------------------------------------------------------------- #
+def _slow_search(
+    store: VectorStore,
+    vector: list[float],
+    top_k: int = 5,
+    document_ids: list[str] | None = None,
+    min_score: float = 0.0,
+) -> list[tuple[str, float]]:
+    """Reference dense search: decode and score every chunk in Python."""
+    query = np.asarray(list(vector), dtype=np.float32).ravel()
+    if query.size == 0:
+        return []
+    norm = float(np.linalg.norm(query))
+    if norm == 0.0:
+        return []
+    query = query / norm
+
+    scored: list[tuple[float, dict]] = []
+    for row in store.all_chunks(document_ids):
+        candidate = np.frombuffer(bytes(row["vector"]), dtype=np.float32)
+        if candidate.size != query.size:
+            fitted = np.zeros(query.size, dtype=np.float32)
+            fitted[: min(candidate.size, query.size)] = candidate[: query.size]
+            candidate = fitted
+        candidate_norm = float(np.linalg.norm(candidate))
+        if candidate_norm == 0.0:
+            continue
+        score = float(np.dot(candidate / candidate_norm, query))
+        if score >= min_score:
+            scored.append((score, row))
+
+    scored.sort(key=lambda item: (-item[0], item[1]["ordinal"]))
+    return [(row["id"], score) for score, row in scored[:top_k]]
+
+
+def _slow_keyword_search(
+    store: VectorStore,
+    query: str,
+    top_k: int = 5,
+    document_ids: list[str] | None = None,
+) -> list[tuple[str, float]]:
+    """Reference lexical search: tokenise every chunk on every call."""
+    from app.rag.store import _idf, _tokenise
+
+    terms = list(dict.fromkeys(_tokenise(query)))
+    rows = store.all_chunks(document_ids)
+    if not terms or not rows:
+        return []
+
+    counts = []
+    for row in rows:
+        per_row: dict[str, int] = {}
+        for token in _tokenise(row["text"]):
+            per_row[token] = per_row.get(token, 0) + 1
+        counts.append(per_row)
+
+    total = len(rows)
+    weights = {}
+    for term in terms:
+        frequency = sum(1 for per_row in counts if term in per_row)
+        if frequency:
+            weights[term] = _idf(frequency, total)
+    weight_total = sum(weights.values())
+    if weight_total <= 0:
+        return []
+
+    scored: list[tuple[float, dict]] = []
+    for row, per_row in zip(rows, counts, strict=True):
+        matched = 0.0
+        for term in terms:
+            frequency = per_row.get(term, 0)
+            if frequency:
+                matched += weights[term] * min(1.0, 1.0 + np.log1p(frequency) / 4.0)
+        if matched <= 0.0:
+            continue
+        scored.append((min(1.0, matched / weight_total), row))
+
+    scored.sort(key=lambda item: (-item[0], item[1]["ordinal"]))
+    return [(row["id"], score) for score, row in scored[:top_k]]
+
+
+def _varied_corpus(store: VectorStore) -> None:
+    _add(
+        store,
+        [
+            "photosynthesis converts light energy into chemical energy",
+            "the stock market fell on tuesday after the rate decision",
+            "light energy and photosynthesis in the chloroplast",
+            "relativity: the speed of light is constant for every observer",
+            "gravitational lensing bends light around a massive cluster",
+        ],
+        [
+            _unit(1, 0, 0, 0),
+            _unit(0, 1, 0, 0),
+            _unit(0.9, 0.1, 0, 0),
+            _unit(0.6, 0.8, 0, 0),
+            [0.0, 0.0, 0.0, 0.0],  # zero vector: never a match
+        ],
+        title="Varied",
+    )
+    _add(
+        store,
+        [
+            "energy markets and the price of light crude oil",
+            "the chloroplast is where light reactions happen",
+        ],
+        [_unit(0, 0, 1, 0), _unit(0.2, 0.2, 0.2, 0.2)],
+        title="Second",
+    )
+
+
+def test_fast_dense_search_matches_the_per_chunk_loop(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _varied_corpus(store)
+
+    for query in (_unit(1, 0, 0, 0), _unit(0.3, 0.9, 0.1, 0), _unit(0, 0, 0, 1)):
+        for top_k in (1, 3, 10):
+            fast = [(hit.chunk_id, hit.score) for hit in store.search(query, top_k=top_k)]
+            slow = _slow_search(store, query, top_k=top_k)
+            assert [chunk_id for chunk_id, _ in fast] == [chunk_id for chunk_id, _ in slow]
+            assert [score for _, score in fast] == pytest.approx(
+                [score for _, score in slow], abs=1e-5
+            )
+
+
+def test_fast_dense_search_matches_the_per_chunk_loop_with_filters(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _varied_corpus(store)
+    document_ids = [store.list_documents()[0]["id"]]
+
+    for min_score in (0.0, 0.5):
+        fast = [
+            (hit.chunk_id, hit.score)
+            for hit in store.search(_unit(0.8, 0.2, 0, 0), top_k=5, min_score=min_score)
+        ]
+        slow = _slow_search(store, _unit(0.8, 0.2, 0, 0), top_k=5, min_score=min_score)
+        assert [chunk_id for chunk_id, _ in fast] == [chunk_id for chunk_id, _ in slow]
+
+        filtered = [
+            hit.chunk_id
+            for hit in store.search(
+                _unit(0.8, 0.2, 0, 0), top_k=5, document_ids=document_ids
+            )
+        ]
+        expected = [
+            chunk_id
+            for chunk_id, _ in _slow_search(
+                store, _unit(0.8, 0.2, 0, 0), top_k=5, document_ids=document_ids
+            )
+        ]
+        assert filtered == expected
+
+
+def test_fast_lexical_search_matches_the_per_chunk_loop(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _varied_corpus(store)
+
+    for query in ("light energy", "photosynthesis light energy", "relativity observer", "zzz"):
+        for top_k in (1, 3, 10):
+            fast = [
+                (hit.chunk_id, hit.lexical_score)
+                for hit in store.keyword_search(query, top_k=top_k)
+            ]
+            slow = _slow_keyword_search(store, query, top_k=top_k)
+            assert [chunk_id for chunk_id, _ in fast] == [chunk_id for chunk_id, _ in slow]
+            assert [score for _, score in fast] == pytest.approx(
+                [score for _, score in slow], abs=1e-9
+            )
+
+
+def test_fast_lexical_search_matches_the_per_chunk_loop_with_filters(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _varied_corpus(store)
+    document_ids = [store.list_documents()[-1]["id"]]
+
+    fast = [hit.chunk_id for hit in store.keyword_search("light energy", document_ids=document_ids)]
+    slow = [
+        chunk_id
+        for chunk_id, _ in _slow_keyword_search(
+            store, "light energy", document_ids=document_ids
+        )
+    ]
+    assert fast == slow
+
+
+def test_the_retrieval_index_is_rebuilt_when_the_corpus_changes(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _add(store, ["alpha"], [_unit(1, 0)])
+    assert len(store.search(_unit(1, 0))) == 1
+
+    # Warm the cache, then change the corpus: a stale matrix would still say 1.
+    _add(store, ["beta"], [_unit(1, 0)])
+    assert len(store.search(_unit(1, 0))) == 2
+
+    store.delete_document(store.list_documents()[0]["id"])
+    assert len(store.search(_unit(1, 0))) == 1
+
+
+def test_search_and_keyword_search_do_not_hold_the_store_lock_while_scoring(
+    tmp_path: Path,
+) -> None:
+    """A slow scorer must not block another thread's write."""
+    store = _store(tmp_path)
+    _varied_corpus(store)
+    store.search(_unit(1, 0, 0, 0))  # build the index once
+
+    blocked: list[float] = []
+
+    def writer() -> None:
+        started = time.perf_counter()
+        _add(store, ["gamma"], [_unit(0, 1)])
+        blocked.append(time.perf_counter() - started)
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    store.search(_unit(1, 0, 0, 0))
+    thread.join()
+
+    assert blocked and blocked[0] < 1.0
+
+
+def test_the_corpus_matrix_is_built_once_for_many_queries(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The old implementation decoded every BLOB on every query."""
+    from app.rag import store as store_module
+
+    builds: list[int] = []
+    original = store_module._stack
+
+    def counting(blobs):
+        builds.append(1)
+        return original(blobs)
+
+    monkeypatch.setattr(store_module, "_stack", counting)
+    store = _store(tmp_path)
+    _varied_corpus(store)
+
+    for _ in range(3):
+        store.search(_unit(1, 0, 0, 0))
+        store.keyword_search("light energy")
+
+    assert len(builds) == 1
+
+
+def test_an_older_database_gains_the_stored_path_column(tmp_path: Path) -> None:
+    """A database created before upload tracking existed must still work."""
+    path = tmp_path / "legacy.sqlite3"
+    legacy = sqlite3.connect(path)
+    legacy.executescript(
+        """
+        CREATE TABLE documents (
+            id           TEXT PRIMARY KEY,
+            filename     TEXT NOT NULL DEFAULT '',
+            title        TEXT NOT NULL DEFAULT '',
+            mime         TEXT NOT NULL DEFAULT 'text/plain',
+            size_bytes   INTEGER NOT NULL DEFAULT 0,
+            pages        INTEGER NOT NULL DEFAULT 0,
+            chunk_count  INTEGER NOT NULL DEFAULT 0,
+            created_at   TEXT NOT NULL,
+            source       TEXT NOT NULL DEFAULT 'upload',
+            status       TEXT NOT NULL DEFAULT 'ready',
+            sha256       TEXT
+        );
+        """
+    )
+    legacy.commit()
+    legacy.close()
+
+    store = VectorStore(path)
+    document_id = store.add_document(
+        {"title": "Legacy", "stored_path": str(tmp_path / "uploads" / "old.txt")},
+        _chunks(["old text"]),
+        [_unit(1, 0)],
+    )
+
+    assert store.get_document(document_id)["title"] == "Legacy"
+    assert store.corpus_version() >= 1
+    store.close()

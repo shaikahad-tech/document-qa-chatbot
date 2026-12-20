@@ -6,8 +6,10 @@ chunker never has to know what it is reading. The mapping is:
 * PDF  -> one ``Page`` per PDF page (``number`` is 1-based).
 * DOCX -> one ``Page`` per heading-delimited section (``heading`` filled).
 * HTML -> one ``Page`` per ``<h1>``/``<h2>`` section, chrome stripped.
-* TXT/MD -> ~page-sized blocks split on blank lines, markdown ``#`` headings
-  detected and promoted to ``Page.heading``.
+* TXT/MD -> ~page-sized blocks split on blank lines; markdown ``#`` headings
+  become ``Page.heading`` (the current section), and the document's ``#`` title
+  is attached to the first page so it survives to title derivation. Plain text
+  has no headings, so its pages keep ``heading=None``.
 
 Loaders never raise for recoverable problems (a page with no extractable
 text yields an empty page, which the chunker skips); they raise
@@ -88,7 +90,7 @@ def load_document(path: Path, mime: str | None = None) -> list[Page]:
     elif suffix in {".html", ".htm"}:
         pages = _load_html(file_path)
     else:
-        pages = _load_text(file_path)
+        pages = _load_text(file_path, markdown=suffix in {".md", ".markdown"})
 
     pages = _finalise(pages)
     if not pages:
@@ -212,13 +214,22 @@ def _load_html(path: Path) -> list[Page]:
     return pages
 
 
-def _load_text(path: Path) -> list[Page]:
+def _load_text(path: Path, markdown: bool = False) -> list[Page]:
+    """Split plain text (and markdown) into ~page-sized pages.
+
+    For markdown, ``#`` headings are section boundaries: every page carries the
+    heading of the section it starts in, so a citation can say where it came
+    from. The level-1 heading is the document title, and it is attached to the
+    first page (a level-2 heading must never stand in for it). Plain text has no
+    heading structure at all, so its pages report ``heading=None``.
+    """
     raw = path.read_text(encoding="utf-8", errors="replace")
     blocks = [block.strip() for block in _BLANK_LINE_RE.split(raw) if block.strip()]
 
     pages: list[Page] = []
     buffer: list[str] = []
-    heading: str | None = None
+    title: str | None = None
+    section: str | None = None
     buffer_chars = 0
 
     def flush() -> None:
@@ -228,17 +239,20 @@ def _load_text(path: Path) -> list[Page]:
                 Page(
                     text=_clean_text("\n\n".join(buffer)),
                     number=len(pages) + 1,
-                    heading=heading,
+                    heading=title if (title and not pages) else section,
                 )
             )
             buffer = []
             buffer_chars = 0
 
     for block in blocks:
-        match = _MD_HEADING_RE.match(block.splitlines()[0]) if block else None
+        match = _MD_HEADING_RE.match(block.splitlines()[0]) if (markdown and block) else None
         if match and len(block.splitlines()) <= 2:
             flush()
-            heading = match.group(2).strip()
+            text = match.group(2).strip()
+            section = text
+            if len(match.group(1)) == 1 and title is None:
+                title = text
             continue
         buffer.append(block)
         buffer_chars += len(block)

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -19,6 +20,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from app.config import Settings
 from app.rag.embeddings import get_embedder
+from app.rag.loaders import load_document
 from app.rag.store import VectorStore
 from app.services.ingest import IngestionError, Ingestor, derive_title
 
@@ -385,3 +387,288 @@ def test_list_samples_without_directory_is_empty(tmp_path: Path) -> None:
     settings.samples_dir.rmdir()
 
     assert ingestor.list_samples() == []
+
+
+# --------------------------------------------------------------------------- #
+# upload files: written once, removed on failure and on delete
+# --------------------------------------------------------------------------- #
+def _stored_files(settings: Settings) -> list[Path]:
+    return sorted(path for path in settings.upload_dir.iterdir() if path.is_file())
+
+
+def test_duplicate_upload_writes_no_second_file(tmp_path: Path, monkeypatch) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, _store = make_ingestor(settings)
+    payload = (PARAGRAPH * 2).encode("utf-8")
+    writes: list[Path] = []
+    original = Path.write_bytes
+
+    def counting_write(path: Path, data: bytes) -> int:
+        if Path(settings.upload_dir) in path.resolve().parents:
+            writes.append(path)
+        return original(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", counting_write)
+
+    ingestor.ingest_bytes(payload, "notes.txt", "text/plain")
+    ingestor.ingest_bytes(payload, "notes.txt", "text/plain")
+
+    assert len(writes) == 1  # the duplicate never reaches the disk
+    assert len(_stored_files(settings)) == 1
+
+
+def test_duplicate_upload_is_not_reparsed_or_reembedded(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    recorder = RecordingEmbedder(get_embedder(settings))
+    ingestor, _store = make_ingestor(settings, embedder=recorder)
+    payload = (PARAGRAPH * 2).encode("utf-8")
+
+    ingestor.ingest_bytes(payload, "notes.txt", "text/plain")
+    batches = list(recorder.batch_sizes)
+
+    ingestor.ingest_bytes(payload, "notes.txt", "text/plain")
+
+    assert recorder.batch_sizes == batches
+
+
+def test_failed_ingest_removes_the_stored_file(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, store = make_ingestor(settings)
+
+    with pytest.raises(IngestionError):
+        ingestor.ingest_bytes(b"   \n\n\t  \n", "blank.txt", "text/plain")
+
+    assert _stored_files(settings) == []
+    assert store.list_documents() == []
+
+
+def test_failed_embedding_removes_the_stored_file(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+
+    class BrokenEmbedder:
+        name = "broken"
+
+        def embed_documents(self, texts):
+            raise RuntimeError("provider down")
+
+        def embed_query(self, text):
+            raise RuntimeError("provider down")
+
+    ingestor, store = make_ingestor(settings, embedder=BrokenEmbedder())
+
+    with pytest.raises(IngestionError):
+        ingestor.ingest_bytes((PARAGRAPH * 2).encode("utf-8"), "notes.txt", "text/plain")
+
+    assert _stored_files(settings) == []
+    assert store.list_documents() == []
+
+
+def test_deleting_the_document_removes_the_upload(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, store = make_ingestor(settings)
+    document = ingestor.ingest_bytes((PARAGRAPH * 2).encode("utf-8"), "notes.txt", "text/plain")
+    assert len(_stored_files(settings)) == 1
+
+    assert store.delete_document(document["id"]) is True
+
+    assert _stored_files(settings) == []
+
+
+def test_ingest_file_does_not_own_the_bytes_it_reads(tmp_path: Path) -> None:
+    """A file the caller passed in is never deleted with the document."""
+    settings = make_settings(tmp_path)
+    ingestor, store = make_ingestor(settings)
+    source = tmp_path / "relativity.txt"
+    source.write_text(PARAGRAPH * 2, encoding="utf-8")
+    document = ingestor.ingest_file(source)
+
+    assert store.delete_document(document["id"]) is True
+
+    assert source.exists()
+    assert _stored_files(settings) == []
+
+
+def test_concurrent_identical_uploads_create_one_document(tmp_path: Path, monkeypatch) -> None:
+    """The unique index, not the pre-flight lookup, is what makes this safe."""
+    settings = make_settings(tmp_path)
+    ingestor, store = make_ingestor(settings)
+    payload = (PARAGRAPH * 2).encode("utf-8")
+
+    original = store.get_document_by_sha256
+    calls = {"count": 0}
+    guard = threading.Lock()
+
+    def blind_first_lookups(sha256):
+        # Both racing ingestors pass their duplicate check before either
+        # insert lands: exactly the check-then-act window.
+        with guard:
+            calls["count"] += 1
+            blind = calls["count"] <= 2
+        return None if blind else original(sha256)
+
+    monkeypatch.setattr(store, "get_document_by_sha256", blind_first_lookups)
+
+    results: list[dict] = []
+    errors: list[BaseException] = []
+    start = threading.Barrier(2)
+
+    def worker() -> None:
+        try:
+            start.wait(timeout=5)
+            results.append(ingestor.ingest_bytes(payload, "notes.txt", "text/plain"))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    assert len(results) == 2
+    assert len({document["id"] for document in results}) == 1
+    assert len(store.list_documents()) == 1
+    assert store.count_chunks() == results[0]["chunk_count"]
+    assert len(_stored_files(settings)) == 1
+
+
+# --------------------------------------------------------------------------- #
+# title derivation (front matter, H1 vs H2)
+# --------------------------------------------------------------------------- #
+def test_title_skips_front_matter_and_takes_the_colon_line(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, _store = make_ingestor(settings)
+    source = tmp_path / "book.txt"
+    source.write_text(
+        "cover\n\n\nRelativity: The Special and General Theory\n\nby Albert Einstein\n\n"
+        + PARAGRAPH * 2,
+        encoding="utf-8",
+    )
+
+    document = ingestor.ingest_file(source)
+
+    assert document["title"] == "Relativity: The Special and General Theory"
+
+
+def test_title_prefers_a_colon_line_over_a_banner(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, _store = make_ingestor(settings)
+    source = tmp_path / "book.txt"
+    source.write_text(
+        "ALBERT EINSTEIN REFERENCE ARCHIVE\n\n"
+        "Relativity: The Special and General Theory\n\n"
+        "by Albert Einstein\n\n"
+        + PARAGRAPH,
+        encoding="utf-8",
+    )
+
+    document = ingestor.ingest_file(source)
+
+    assert document["title"] == "Relativity: The Special and General Theory"
+
+
+def test_title_skips_short_and_named_front_matter(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, _store = make_ingestor(settings)
+    source = tmp_path / "manual.txt"
+    source.write_text(
+        "1\n\nContents\n\nIndex\n\nWidget Assembly Guide\n\n" + PARAGRAPH,
+        encoding="utf-8",
+    )
+
+    document = ingestor.ingest_file(source)
+
+    assert document["title"] == "Widget Assembly Guide"
+
+
+def test_title_keeps_a_document_whose_first_line_is_its_title(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, _store = make_ingestor(settings)
+    source = tmp_path / "manual.txt"
+    source.write_text("Aurora-7 Field Manual\n\nOverview\n\n" + PARAGRAPH, encoding="utf-8")
+
+    document = ingestor.ingest_file(source)
+
+    assert document["title"] == "Aurora-7 Field Manual"
+
+
+def test_markdown_title_prefers_h1_over_h2(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, _store = make_ingestor(settings)
+    source = tmp_path / "guide.md"
+    source.write_text(
+        "# Widget Assembly Guide\n\n## Assembly\n\n" + PARAGRAPH,
+        encoding="utf-8",
+    )
+
+    document = ingestor.ingest_file(source)
+
+    assert document["title"] == "Widget Assembly Guide"
+
+
+def test_bundled_book_title_is_not_its_front_matter() -> None:
+    """The reported bug: the sample book's title came back as "cover"."""
+    book = Path(__file__).resolve().parents[2] / "data" / "samples" / "relativity.txt"
+    if not book.is_file():
+        pytest.skip("bundled sample is not present")
+
+    pages = load_document(book, "text/plain")
+
+    assert derive_title(book.name, pages) == "Relativity: The Special and General Theory"
+
+
+# --------------------------------------------------------------------------- #
+# heading provenance
+# --------------------------------------------------------------------------- #
+GUIDE = (
+    "# Widget Assembly Guide\n\n"
+    "This guide explains how to assemble the widget from the shipping crate.\n\n"
+    "## Assembly\n\n" + PARAGRAPH + "\n\n"
+    "## Maintenance\n\n" + PARAGRAPH
+)
+
+
+def test_markdown_pages_carry_their_section_heading(tmp_path: Path) -> None:
+    source = tmp_path / "guide.md"
+    source.write_text(GUIDE, encoding="utf-8")
+
+    pages = load_document(source, "text/markdown")
+
+    assert [page.heading for page in pages] == [
+        "Widget Assembly Guide",
+        "Assembly",
+        "Maintenance",
+    ]
+
+
+def test_markdown_chunks_carry_the_section_heading(tmp_path: Path) -> None:
+    settings = make_settings(tmp_path)
+    ingestor, store = make_ingestor(settings)
+    source = tmp_path / "guide.md"
+    source.write_text(GUIDE, encoding="utf-8")
+
+    ingestor.ingest_file(source)
+
+    headings = {chunk["heading"] for chunk in store.all_chunks()}
+    assert {"Widget Assembly Guide", "Assembly", "Maintenance"} <= headings
+
+
+def test_plain_text_pages_have_no_heading_but_keep_their_text(tmp_path: Path) -> None:
+    source = tmp_path / "plain.txt"
+    source.write_text(PARAGRAPH * 3, encoding="utf-8")
+
+    pages = load_document(source, "text/plain")
+
+    assert [page.heading for page in pages] == [None] * len(pages)
+    assert all(page.text.strip() for page in pages)
+
+
+def test_a_hash_line_in_plain_text_is_not_a_heading(tmp_path: Path) -> None:
+    source = tmp_path / "plain.txt"
+    source.write_text("# not a heading\n\n" + PARAGRAPH, encoding="utf-8")
+
+    pages = load_document(source, "text/plain")
+
+    assert [page.heading for page in pages] == [None]
+    assert "# not a heading" in pages[0].text

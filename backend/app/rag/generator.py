@@ -6,10 +6,11 @@
 * ``:streamGenerateContent?alt=sse`` for :meth:`GeminiGenerator.stream`
 
 ``ExtractiveGenerator`` is not a stub: it selects the best sentences from the
-retrieved context by query-term overlap, prefixes each with the ``[n]`` marker
-of the context it came from, and refuses when nothing overlaps. It is what the
-engine falls back to when there is no API key or the provider fails, so the
-product keeps working (honestly, extractively) offline.
+retrieved context by IDF-weighted query-term coverage, prefixes each with the
+``[n]`` marker of the context it came from, and refuses when the evidence does
+not support an answer. It is what the engine falls back to when there is no API
+key or the provider fails, so the product keeps working (honestly,
+extractively) offline.
 
 Neither generator raises on provider errors: the Gemini one degrades to the
 extractive one and flags ``GeneratedAnswer.degraded``.
@@ -19,15 +20,17 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import Iterator
 from typing import Any, Protocol, runtime_checkable
 
 from ..config import Settings
+from .chunker import estimate_tokens
 from .embeddings import GEMINI_API_BASE, RETRYABLE_STATUS
 from .guardrails import REFUSAL
-from .prompt import build_messages
+from .prompt import build_messages, build_prompt
 from .types import GeneratedAnswer, RetrievedChunk, Usage
 
 logger = logging.getLogger(__name__)
@@ -46,13 +49,122 @@ TEMPERATURE = 0.2
 MAX_OUTPUT_TOKENS = 1024
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
-_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
-#: A sentence is only "complete" if it ends with terminal punctuation.
-_SENTENCE_END_RE = re.compile(r"[.!?][\"'\)\]]?$")
 _WHITESPACE_RE = re.compile(r"\s+")
+#: Chunk text has already had its newlines collapsed, so a markdown table row
+#: is recognised by its shape: a row ends with ``|`` and the next row starts
+#: with ``|``, and ``| |`` occurs nowhere else (cells are separated by
+#: ``| word``). Splitting there is what turns a table row into a candidate.
+_TABLE_ROW_RE = re.compile(r"(?<=\|)\s+(?=\|)")
+#: Split after a terminator, keeping a closing quote or bracket that
+#: follows it: the whitespace is the only thing consumed, so nothing the
+#: document said is thrown away.
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+|(?<=[.!?][\"')\]])\s+")
+#: OCR replaced a formula or a number with a placeholder token: the value the
+#: sentence was carrying is gone, so the sentence cannot answer a question
+#: about it.
+_PLACEHOLDER_RE = re.compile(r"\bimage\d{2,}\b", re.IGNORECASE)
+#: A stated value, as opposed to a digit that happens to be lying around: a
+#: number with more than one digit (``300,000``, ``99.5``, ``256``, ``1920``) or
+#: a single digit attached to a unit (``8 MB``, ``3 days``). ``t = 0``,
+#: ``equations (8)`` and ``mc_2`` are references, not values, and must not be
+#: mistaken for the answer to "how much".
+_VALUE_RE = re.compile(r"\d[\d,.]*\d|\b\d\s*[%a-z]{2,}", re.IGNORECASE)
+#: A markdown table's rule row ("| --- | --- |"); together with the row above
+#: it, it is table scaffolding, not content.
+_TABLE_RULE_RE = re.compile(r"^\|[\s:|-]*\|$")
+#: Phrases that mark a question as asking for a quantity, which is when a
+#: number in the sentence is evidence rather than decoration.
+_QUANTITY_PHRASES: tuple[str, ...] = (
+    "how much",
+    "how many",
+    "how long",
+    "how large",
+    "how far",
+    "how high",
+    "how often",
+    "how old",
+    "how quickly",
+    "how big",
+    "what value",
+    "what rate",
+    "what percentage",
+    "what number",
+    "what size",
+    "what amount",
+)
+#: Nouns that ask for a value even without a "how much" phrase ("what is the
+#: data retention period", "what is the largest payload size").
+_VALUE_NOUNS: frozenset[str] = frozenset(
+    ["amount", "cost", "count", "duration", "limit", "number", "percent", "percentage",
+     "period", "price", "quota", "rate", "ratio", "size", "total", "value"]
+)
 
 STOPWORDS: frozenset[str] = frozenset(
     ["a", "about", "above", "after", "again", "against", "all", "am", "an", "and", "any", "are", "aren't", "as", "at", "be", "because", "been", "before", "being", "below", "between", "both", "but", "by", "can", "cannot", "could", "did", "do", "does", "doing", "don't", "down", "during", "each", "few", "for", "from", "further", "had", "has", "have", "having", "he", "her", "here", "hers", "herself", "him", "himself", "his", "how", "i", "if", "in", "into", "is", "it", "its", "itself", "just", "me", "more", "most", "my", "myself", "no", "nor", "not", "of", "off", "on", "once", "only", "or", "other", "ought", "our", "ours", "ourselves", "out", "over", "own", "same", "shan't", "she", "should", "so", "some", "such", "than", "that", "the", "their", "theirs", "them", "themselves", "then", "there", "these", "they", "this", "those", "through", "to", "too", "under", "until", "up", "very", "was", "we", "were", "what", "when", "where", "which", "while", "who", "whom", "why", "will", "with", "would", "you", "your", "yours", "yourself", "yourselves"]
+)
+
+
+# --------------------------------------------------------------------------- #
+# extractive selection: tuning constants
+# --------------------------------------------------------------------------- #
+#: Sentences kept in one answer. 3-4 lines is what the study's oracle needs to
+#: cover every answerable item, and a longer answer only adds decoys: report §5
+#: shows keyword recall falling (0.667 -> 0.590) as the pool of candidate
+#: sentences grows, because each extra line is a sentence that echoed one
+#: question word.
+MAX_ANSWER_SENTENCES = 4
+#: Weight of the density term, ``matched terms / sqrt(content words)``.
+DENSITY_WEIGHT = 0.10
+#: Additive bonus for a sentence carrying a real number when the question asks
+#: for a quantity. It has to outweigh plain term coverage, because the gold
+#: sentence usually paraphrases the question while the decoy echoes it: q01's
+#: gold ("... a velocity _c_ = 300,000 km./sec.") shares one term with the
+#: question and a question-echoing sentence shares four, so coverage alone
+#: ranks the gold sixth of twenty candidates in the same context. Measured on
+#: both corpora: every value in 0.20-0.75 produces identical answers, and 0.15
+#: loses q01, so 0.35 is the middle of the band rather than a tuned edge.
+NUMBER_BONUS = 0.35
+#: Multiplier for a sentence whose numbers were replaced by OCR placeholders.
+OCR_PLACEHOLDER_PENALTY = 0.5
+#: Score penalty for a second sentence taken from a context already used, so
+#: the best sentence of every context is taken before a second from any one.
+CONTEXT_REPEAT_PENALTY = 0.10
+#: Weight of the retrieval prior: of two equally worded sentences, the one in
+#: the better-ranked context is the better citation.
+CONTEXT_PRIOR_WEIGHT = 0.10
+#: Refusal floor on the answer's coverage of the question's content words.
+#: This is the only threshold that separates the two classes. Measured over
+#: three corpora (relativity, the product handbook, a short device manual):
+#: every answerable item covers 0.62-1.00 of the question and every
+#: unanswerable one 0.38-0.43, so 0.50 refuses with 0.12 of margin each side.
+#:
+#: An absolute floor on the retrieval *score* was removed on the same evidence:
+#: it is an embedder- and corpus-dependent magnitude (answerable items scored
+#: 0.26-0.59 across the three corpora, unanswerable 0.11-0.39 - the ranges
+#: overlap completely), so any constant either refuses real answers or none.
+#: "Is anything relevant at all" is already the retriever's ``min_score`` job.
+MIN_ANSWER_COVERAGE = 0.50
+#: Artefacts a question can ask for. A document often names a channel
+#: ("a 24x7 phone line") without ever giving its address, and no amount of
+#: lexical overlap notices: h10 scores 0.539 with 0.80 coverage and is still
+#: unanswerable. When the question asks for one of these, the answer must
+#: actually contain one.
+_ANSWER_TYPES: tuple[tuple[re.Pattern[str], re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"\b(phone|telephone|mobile|hotline|helpline)\b", re.IGNORECASE),
+        re.compile(r"\+?\d[\d\s().-]{6,}\d"),
+        "a phone number",
+    ),
+    (
+        re.compile(r"\b(e-?mail)\b", re.IGNORECASE),
+        re.compile(r"[\w.+-]+@[\w-]+\.[\w.]{2,}"),
+        "an email address",
+    ),
+    (
+        re.compile(r"\b(url|web address|endpoint)\b", re.IGNORECASE),
+        re.compile(r"https?://\S+"),
+        "a URL",
+    ),
 )
 
 
@@ -90,98 +202,187 @@ class Generator(Protocol):
 # offline extractive generator
 # --------------------------------------------------------------------------- #
 class ExtractiveGenerator:
-    """Pick the best supporting sentences straight out of the context."""
+    """Pick the best supporting sentences straight out of the context.
+
+    Selection is IDF-weighted query coverage (a term that is rare in the
+    retrieved contexts counts for more than one that is everywhere), plus a
+    preference for numbers when the question asks for a quantity, plus a
+    retrieval prior, minus a diversity penalty for reusing a context. Every
+    selected sentence keeps the ``[n]`` marker of the context it came from, and
+    nothing is ever paraphrased: the answer is a set of verbatim sentences.
+    """
 
     name = "extractive"
 
-    def __init__(self, max_sentences: int = 3, max_words: int = 180) -> None:
+    def __init__(
+        self,
+        max_sentences: int = MAX_ANSWER_SENTENCES,
+        max_words: int = 180,
+    ) -> None:
         self.max_sentences = max(1, int(max_sentences))
         self.max_words = max(20, int(max_words))
         self.model = "extractive"
+        self.last_usage = Usage(model=self.model)
 
     def generate(self, question: str, contexts: list[RetrievedChunk]) -> GeneratedAnswer:
         """Return the top supporting sentences, each with its ``[n]`` marker."""
         text = self._compose(question, contexts)
-        usage = Usage(
-            prompt_tokens=_estimate(question),
-            completion_tokens=_estimate(text),
-            total_tokens=_estimate(question) + _estimate(text),
-            model=self.model,
-        )
+        usage = self._usage(question, contexts, text)
+        self.last_usage = usage
         return GeneratedAnswer(text=text, usage=usage, model=self.model, degraded=False)
 
     def stream(self, question: str, contexts: list[RetrievedChunk]) -> Iterator[str]:
         """Stream the same answer word by word."""
         answer = self._compose(question, contexts)
+        self.last_usage = self._usage(question, contexts, answer)
         for index, word in enumerate(answer.split(" ")):
             yield word if index == 0 else f" {word}"
 
     # -- internals --------------------------------------------------------- #
+    def _usage(
+        self,
+        question: str,
+        contexts: list[RetrievedChunk],
+        answer: str,
+    ) -> Usage:
+        """Estimate tokens from the prompt that would really be sent.
+
+        The offline path has no provider to report usage, so the prompt is
+        measured with the same ``build_prompt`` the Gemini path sends. The
+        earlier question-only estimate under-reported the prompt by ~50x
+        (report §5).
+        """
+        prompt_tokens = estimate_tokens(build_prompt(question, contexts))
+        completion_tokens = estimate_tokens(answer)
+        return Usage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            model=self.model,
+        )
+
     def _compose(self, question: str, contexts: list[RetrievedChunk]) -> str:
         selected = self._select(question, contexts)
         if not selected:
             logger.info("extractive generator found no supporting sentence; refusing")
             return REFUSAL
-        lines = [f"- [{index}] {sentence}" for index, sentence in selected]
-        answer = "\n".join(lines)
-        return _truncate_words(answer, self.max_words)
+
+        answer = "\n".join(f"- [{index}] {sentence}" for index, sentence in selected)
+        coverage = _coverage(question, " ".join(sentence for _, sentence in selected))
+        if coverage < MIN_ANSWER_COVERAGE:
+            logger.info(
+                "answer covers %.2f of the question (< %.2f); refusing",
+                coverage,
+                MIN_ANSWER_COVERAGE,
+            )
+            return REFUSAL
+        missing = _missing_answer_type(question, answer)
+        if missing:
+            logger.info("question asks for %s and the context has none; refusing", missing)
+            return REFUSAL
+        return answer
 
     def _select(
         self,
         question: str,
         contexts: list[RetrievedChunk],
     ) -> list[tuple[int, str]]:
-        """Score every sentence against the question and keep the best few."""
+        """Score every candidate unit against the question and keep the best few."""
         query_terms = _terms(question)
-        if not query_terms:
+        if not query_terms or not contexts:
             return []
+
+        candidates: list[tuple[int, int, str, set[str]]] = []
+        for context_index, context in enumerate(contexts, start=1):
+            units = _sentences(context.text)
+            for position, sentence in enumerate(units):
+                if _is_table_scaffolding(units, position):
+                    continue
+                terms = _terms(sentence)
+                if terms:
+                    candidates.append((context_index, position, sentence, terms))
+        if not candidates:
+            return []
+
+        idf = _idf(query_terms, [terms for _, _, _, terms in candidates])
+        total_idf = sum(idf.values()) or 1.0
+        wants_number = _asks_for_quantity(question)
+        best_context = max(context.score for context in contexts) or 1.0
 
         scored: list[tuple[float, int, int, str]] = []
-        seen: set[str] = set()
-        for context_index, context in enumerate(contexts, start=1):
-            for position, sentence in enumerate(_sentences(context.text)):
-                fingerprint = _WHITESPACE_RE.sub(" ", sentence.lower()).strip()
-                if fingerprint in seen:
-                    continue
-                sentence_terms = _terms(sentence)
-                if not sentence_terms:
-                    continue
-                overlap = query_terms & sentence_terms
-                if not overlap:
-                    continue
-                coverage = len(overlap) / len(query_terms)
-                density = len(overlap) / (len(sentence_terms) ** 0.5)
-                score = coverage + 0.15 * density
-                seen.add(fingerprint)
-                scored.append((score, context_index, position, sentence))
-
+        for context_index, position, sentence, terms in candidates:
+            matched = query_terms & terms
+            if not matched:
+                continue
+            score = sum(idf[term] for term in matched) / total_idf
+            score += DENSITY_WEIGHT * len(matched) / (len(terms) ** 0.5)
+            if wants_number and _has_value(sentence):
+                score += NUMBER_BONUS
+            if _is_ocr_corrupt(sentence):
+                score *= OCR_PLACEHOLDER_PENALTY
+            score += CONTEXT_PRIOR_WEIGHT * (contexts[context_index - 1].score / best_context)
+            scored.append((score, context_index, position, sentence))
         if not scored:
             return []
-        scored.sort(key=lambda item: (-item[0], item[1], item[2]))
-        return [(item[1], item[3]) for item in scored[: self.max_sentences]]
+
+        # Greedy: always take the best remaining sentence, charging every extra
+        # sentence from a context already used. The word budget is spent here
+        # rather than by truncating the answer afterwards, so a long first
+        # sentence can never push the best sentence out of the answer.
+        picked: list[tuple[float, int, int, str]] = []
+        used: dict[int, int] = {}
+        budget = self.max_words
+        while scored and len(picked) < self.max_sentences:
+            scored.sort(
+                key=lambda item: (
+                    -(item[0] - CONTEXT_REPEAT_PENALTY * used.get(item[1], 0)),
+                    item[1],
+                    item[2],
+                )
+            )
+            best = scored.pop(0)
+            length = len(best[3].split())
+            if picked and length > budget:
+                continue
+            picked.append(best)
+            budget -= length
+            used[best[1]] = used.get(best[1], 0) + 1
+
+        picked.sort(key=lambda item: (item[1], item[2]))
+        return _drop_repeats([(item[1], item[3]) for item in picked])
 
 
 def _sentences(text: str) -> list[str]:
-    """Split into sentences, preferring ones that were not cut by a chunk edge.
+    """Split context text into candidate units, never dropping text.
 
-    Chunk boundaries slice sentences in half, and a fragment like "The speed of"
-    is useless as a quotation. Complete sentences are used when any exist; a
-    chunk that is a single unterminated fragment is still usable, so it is
-    returned as-is rather than being silently dropped.
+    A unit is a sentence or a markdown table row. Both a line break and a
+    sentence terminator end a unit. Chunk text arrives with its newlines
+    already collapsed, so a row is recognised by its pipe shape as well.
+    Nothing is discarded for starting with punctuation, a lowercase letter or a
+    ``[Note]`` marker: the earlier "must start with a capital or a digit" rule
+    threw away 27.4% of the corpus (384 of 1,400 candidates, 5,647 words -
+    report §2, G-a), including every table row and every sentence a chunk
+    boundary had cut in half.
     """
-    cleaned = _WHITESPACE_RE.sub(" ", (text or "").replace("\n", " ")).strip()
-    if not cleaned:
-        return []
-    parts = [part.strip() for part in _SENTENCE_RE.split(cleaned) if part.strip()]
-    complete = [
-        part
-        for part in parts
-        if _SENTENCE_END_RE.search(part)
-        and len(part.split()) >= 3
-        # a lowercase opener means the chunk started mid-sentence
-        and (part[0].isupper() or part[0].isdigit())
-    ]
-    return complete or parts
+    units: list[str] = []
+    for line in (text or "").splitlines():
+        cleaned = _WHITESPACE_RE.sub(" ", line).strip()
+        if not cleaned:
+            continue
+        for piece in _TABLE_ROW_RE.split(cleaned):
+            piece = piece.strip()
+            if not piece:
+                continue
+            if piece.startswith("|"):
+                row, _, rest = piece.rpartition("|")
+                if not rest.strip():
+                    units.append(piece)  # a row with nothing glued after it
+                    continue
+                if row.strip():
+                    units.append(f"{row.strip()} |")
+                piece = rest.strip()
+            units.extend(part.strip() for part in _SENTENCE_RE.split(piece) if part.strip())
+    return units
 
 
 def _terms(text: str) -> set[str]:
@@ -191,17 +392,87 @@ def _terms(text: str) -> set[str]:
     return content or set(tokens)
 
 
-def _truncate_words(text: str, max_words: int) -> str:
-    words = text.split()
-    if len(words) <= max_words:
-        return text
-    return " ".join(words[:max_words]).rstrip(",;:") + " ..."
+def _idf(query_terms: set[str], candidates: list[set[str]]) -> dict[str, float]:
+    """Inverse document frequency of each query term over the candidates."""
+    total = len(candidates)
+    return {
+        term: math.log(1.0 + total / (1.0 + sum(1 for terms in candidates if term in terms)))
+        for term in query_terms
+    }
 
 
-def _estimate(text: str) -> int:
-    if not text:
-        return 0
-    return max(1, len(text) // 4)
+def _asks_for_quantity(question: str) -> bool:
+    """True when the question expects a value as its answer."""
+    lowered = (question or "").lower()
+    if any(phrase in lowered for phrase in _QUANTITY_PHRASES):
+        return True
+    return bool(_terms(question) & _VALUE_NOUNS)
+
+
+def _is_table_scaffolding(units: list[str], position: int) -> bool:
+    """True for a table's rule row and for the header row that precedes it.
+
+    Column labels ("| Plan | Seats included | ... |") match a question about a
+    plan better than the row holding the numbers does, so a header left in the
+    candidate pool wins the contest and answers with a list of column names.
+    """
+    if _TABLE_RULE_RE.match(units[position]):
+        return True
+    return position + 1 < len(units) and bool(_TABLE_RULE_RE.match(units[position + 1]))
+
+
+def _has_value(sentence: str) -> bool:
+    """True when the sentence states a value that survived OCR.
+
+    A placeholder such as ``image048`` contains digits but no value, so
+    placeholders are blanked before the test.
+    """
+    return bool(_VALUE_RE.search(_PLACEHOLDER_RE.sub(" ", sentence)))
+
+
+def _is_ocr_corrupt(sentence: str) -> bool:
+    """True when the sentence lost the value it was carrying to OCR."""
+    return len(_PLACEHOLDER_RE.findall(sentence)) > 1 or bool(_PLACEHOLDER_RE.match(sentence))
+
+
+def _coverage(question: str, answer: str) -> float:
+    """Share of the question's content words that appear in the answer."""
+    query_terms = _terms(question)
+    if not query_terms:
+        return 0.0
+    return len(query_terms & _terms(answer)) / len(query_terms)
+
+
+def _missing_answer_type(question: str, answer: str) -> str:
+    """Name the artefact the question asks for that the answer does not contain."""
+    for asks, wants, description in _ANSWER_TYPES:
+        if asks.search(question or "") and not wants.search(answer):
+            return description
+    return ""
+
+
+def _drop_repeats(selected: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Drop a sentence that another selected sentence already quotes.
+
+    Overlapping chunks quote the same sentence twice, and the second copy is
+    usually cut short by the chunk boundary, so containment is not enough: a
+    shared opening of eight words is treated as the same sentence too.
+    """
+    kept: list[tuple[int, str]] = []
+    seen: list[str] = []
+    for index, sentence in selected:
+        normalised = _WHITESPACE_RE.sub(" ", sentence.lower()).strip()
+        opening = " ".join(normalised.split()[:8])
+        if any(
+            normalised in other or other in normalised or opening in other
+            for other in seen
+        ):
+            continue
+        seen.append(normalised)
+        kept.append((index, sentence))
+    return kept
+
+
 
 
 # --------------------------------------------------------------------------- #

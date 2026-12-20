@@ -1,7 +1,10 @@
 """Document ingestion: file bytes -> pages -> chunks -> vectors -> SQLite.
 
 Policy lives here (extension allowlist, size cap, duplicate detection, embedding
-batching); mechanics live in :mod:`app.rag`.
+batching); mechanics live in :mod:`app.rag`. Two rules keep the upload directory
+bounded: bytes are hashed *before* anything is written, and every file this
+module writes is either recorded on the document row (so a later delete removes
+it) or removed again when ingestion fails.
 """
 
 from __future__ import annotations
@@ -9,6 +12,8 @@ from __future__ import annotations
 import hashlib
 import logging
 import mimetypes
+import re
+import sqlite3
 import uuid
 from pathlib import Path
 from typing import Any
@@ -19,7 +24,7 @@ from ..rag.types import Page
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["IngestionError", "Ingestor", "supported_extensions"]
+__all__ = ["IngestionError", "Ingestor", "derive_title", "supported_extensions"]
 
 _MIME_BY_SUFFIX = {
     ".pdf": "application/pdf",
@@ -34,6 +39,17 @@ _MIME_BY_SUFFIX = {
 #: Longest title/description we derive from a document.
 _MAX_LABEL = 200
 _MAX_DESCRIPTION = 160
+
+#: How many of the first page's lines are considered when guessing a title.
+_TITLE_LINES = 5
+#: Only these first lines may supply a "Title: Subtitle" title.
+_TITLE_COLON_LINES = 3
+#: A line shorter than this is front matter ("cover", "1", "iii"), not a title.
+_MIN_TITLE_CHARS = 8
+#: Scan artefacts that are never a title, whatever their length.
+_TITLE_ARTEFACT_RE = re.compile(
+    r"^(cover|contents|table of contents|title page|index|colophon)$", re.IGNORECASE
+)
 
 
 class IngestionError(ValueError):
@@ -64,11 +80,42 @@ def _first_line(pages: list[Page]) -> str | None:
     return None
 
 
+def _title_candidates(pages: list[Page]) -> list[str]:
+    """Plausible title lines from the first page, front matter removed."""
+    if not pages:
+        return []
+    lines = [
+        line.strip().lstrip("#").strip()
+        for line in pages[0].text.splitlines()
+    ]
+    candidates = [
+        line
+        for line in lines
+        if len(line) >= _MIN_TITLE_CHARS and not _TITLE_ARTEFACT_RE.match(line)
+    ][:_TITLE_LINES]
+    # "Title: Subtitle" is a strong signal, but only right at the top: further
+    # down, a colon means a sentence ("The theory has two parts: ..."), so a
+    # candidate that reads like prose is not a title.
+    for candidate in candidates[:_TITLE_COLON_LINES]:
+        if ":" in candidate and ". " not in candidate:
+            return [candidate]
+    return candidates
+
+
 def derive_title(filename: str, pages: list[Page]) -> str:
-    """Human title: first heading, else first non-empty line, else the stem."""
+    """Human title: heading, else the first real line, else the file stem.
+
+    A heading wins because the loaders attach the document's H1 (or, failing
+    that, its first section heading) to the first page. Otherwise the first
+    line that is not front matter wins: books and reports start with "cover",
+    "contents" or a page number, and the title is the next line down.
+    """
     for page in pages:
         if page.heading and page.heading.strip():
             return page.heading.strip()[:_MAX_LABEL]
+    candidates = _title_candidates(pages)
+    if candidates:
+        return candidates[0][:_MAX_LABEL]
     first_line = _first_line(pages)
     if first_line:
         return first_line[:_MAX_LABEL]
@@ -98,6 +145,9 @@ class Ingestor:
         #: Sample previews are derived once per (path, mtime); parsing the
         #: bundled book on every GET /api/samples would be wasteful.
         self._sample_cache: dict[tuple[str, int], tuple[str, str]] = {}
+        #: The store owns deletion of upload blobs, so it has to know which
+        #: directory they are allowed to live in.
+        self.store.upload_dir = Path(settings.upload_dir)
 
     # -- public API -------------------------------------------------------- #
     def ingest_file(
@@ -120,10 +170,11 @@ class Ingestor:
             raise IngestionError("The file could not be read.") from exc
         if not data:
             raise IngestionError("The file is empty.")
-        return self._ingest(
+        document, _created = self._ingest(
             data=data, path=path, filename=name, mime=_guess_mime(name, mime),
             source=source, title=title,
         )
+        return document
 
     def ingest_bytes(
         self,
@@ -141,6 +192,13 @@ class Ingestor:
             raise IngestionError("The uploaded file is empty.")
         self._check_size(len(data))
 
+        sha256 = hashlib.sha256(data).hexdigest()
+        existing = self.store.get_document_by_sha256(sha256)
+        if existing is not None:
+            # Nothing is written: a duplicate upload leaves no bytes behind.
+            logger.info("duplicate upload for %s (sha256=%s)", name, sha256[:12])
+            return existing
+
         upload_dir = Path(self.settings.upload_dir)
         upload_dir.mkdir(parents=True, exist_ok=True)
         target = upload_dir / f"{uuid.uuid4().hex}{Path(name).suffix.lower()}"
@@ -150,10 +208,21 @@ class Ingestor:
             logger.exception("failed to persist upload %s", name)
             raise IngestionError("The file could not be stored on the server.") from exc
 
-        return self._ingest(
-            data=data, path=target, filename=name, mime=_guess_mime(name, mime),
-            source=source, title=None,
-        )
+        try:
+            document, created = self._ingest(
+                data=data, path=target, filename=name, mime=_guess_mime(name, mime),
+                source=source, title=None, stored_path=target,
+            )
+        except BaseException:
+            # Parse, chunk, embed or insert failed: the bytes on disk are an
+            # orphan now, and nothing else will ever reference them.
+            self._discard(target)
+            raise
+        if not created:
+            # Lost the race against a concurrent upload of the same bytes; the
+            # winner's row (and its file) are the ones that survive.
+            self._discard(target)
+        return document
 
     def list_samples(self) -> list[dict[str, Any]]:
         """Bundled samples as ``{name, title, description, ingested}``."""
@@ -216,12 +285,19 @@ class Ingestor:
         mime: str,
         source: str,
         title: str | None,
-    ) -> dict[str, Any]:
+        stored_path: Path | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Store ``data``; returns ``(document row, created)``.
+
+        ``created`` is ``False`` when the bytes were already indexed (either by
+        an earlier upload or by a concurrent one), in which case the existing
+        row is returned and nothing was written.
+        """
         sha256 = hashlib.sha256(data).hexdigest()
         existing = self.store.get_document_by_sha256(sha256)
         if existing is not None:
             logger.info("duplicate upload for %s (sha256=%s)", filename, sha256[:12])
-            return existing
+            return existing, False
 
         pages = self._load_pages(path, mime, filename)
         try:
@@ -251,13 +327,44 @@ class Ingestor:
             "source": source,
             "status": "ready",
             "sha256": sha256,
+            "stored_path": str(stored_path) if stored_path is not None else None,
         }
-        document_id = self.store.add_document(meta, chunks, vectors)
+        try:
+            document_id = self.store.add_document(meta, chunks, vectors)
+        except sqlite3.IntegrityError:
+            # Another thread inserted the same sha256 between our lookup and our
+            # insert: the partial unique index caught it, so this upload is a
+            # duplicate and the winner's row is the answer.
+            existing = self.store.get_document_by_sha256(sha256)
+            if existing is None:  # pragma: no cover - the index says it exists
+                raise
+            logger.info("concurrent duplicate upload for %s (sha256=%s)", filename, sha256[:12])
+            return existing, False
         logger.info(
             "ingested %s (%s pages, %s chunks, source=%s)",
             filename, len(pages), len(chunks), source,
         )
-        return self.store.get_document(document_id) or {"id": document_id, **meta}
+        return self.store.get_document(document_id) or {"id": document_id, **meta}, True
+
+    def _stored_path(self, path: Path) -> Path | None:
+        """``path`` if it is a file this module wrote into ``upload_dir``, else None."""
+        try:
+            root = Path(self.settings.upload_dir).resolve()
+            resolved = path.resolve()
+        except OSError:  # pragma: no cover - defensive
+            return None
+        return resolved if resolved.is_relative_to(root) else None
+
+    def _discard(self, path: Path) -> None:
+        """Remove a file this module wrote, and only such a file."""
+        if self._stored_path(path) is None:
+            return
+        try:
+            path.unlink()
+        except FileNotFoundError:  # pragma: no cover - already gone
+            pass
+        except OSError:  # pragma: no cover - best effort
+            logger.warning("could not remove failed upload %s", path, exc_info=True)
 
     def _load_pages(self, path: Path, mime: str, filename: str) -> list[Page]:
         try:

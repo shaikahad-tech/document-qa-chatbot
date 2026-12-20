@@ -13,12 +13,13 @@
  *   5. Toasts
  *   6. Health and degraded banner
  *   7. Documents (list, delete, upload)
- *   8. Samples
- *   9. Message rendering (answers, citation chips, sources, actions)
- *  10. Chat: streaming, fallback, cancellation
- *  11. Composer, keyboard and scrolling
- *  12. Sidebar drawer
- *  13. Boot
+ *   8. Conversations (history list, replay)
+ *   9. Samples
+ *  10. Message rendering (answers, citation chips, sources, actions)
+ *  11. Chat: streaming, fallback, cancellation
+ *  12. Composer, keyboard and scrolling
+ *  13. Sidebar drawer
+ *  14. Boot
  */
 
 /* ==========================================================================
@@ -30,6 +31,7 @@ const CHAT_TIMEOUT_MS = 90_000; // streaming answers may be slow; per spec
 const DEFAULT_TIMEOUT_MS = 20_000;
 const MAX_QUESTION_CHARS = 4000;
 const MAX_PINNED_DISTANCE_PX = 96; // how close to the bottom counts as "at bottom"
+const DEMO_SAMPLE = "relativity"; // the bundled document the CTA always loads
 const REFUSAL_RE = /could not find that in the provided document/i;
 const THEME_KEY = "docuchat.theme";
 const BANNER_KEY = "docuchat.bannerDismissed";
@@ -88,19 +90,6 @@ function iconEl(name, className = "") {
   return svg;
 }
 
-const ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-
-/**
- * Escape a string for safe interpolation into HTML or attribute values.
- * Used for markup we compose (e.g. tooltips); model text is rendered through
- * text nodes, which needs no escaping at all.
- * @param {unknown} value
- * @returns {string}
- */
-function escapeHtml(value) {
-  return String(value ?? "").replace(/[&<>"']/g, (ch) => ESCAPES[ch]);
-}
-
 /** @param {number} value @param {number} lo @param {number} hi */
 function clamp(value, lo, hi) {
   return Math.min(hi, Math.max(lo, value));
@@ -139,6 +128,7 @@ function pluralise(count, singular, plural = `${singular}s`) {
 
 const state = {
   /** @type {Array<object>} */ documents: [],
+  /** @type {Array<object>} */ conversations: [],
   /** @type {Array<object>} */ samples: [],
   /** @type {object|null} */ health: null,
   /** @type {string|null} */ conversationId: null,
@@ -845,7 +835,100 @@ function initDropzone() {
 }
 
 /* ==========================================================================
-   8. Samples
+   8. Conversations
+   ========================================================================== */
+
+/** Fetch the conversation list that backs the sidebar. */
+async function refreshConversations() {
+  try {
+    const data = await apiJson(`${API}/conversations`);
+    state.conversations = Array.isArray(data.conversations) ? data.conversations : [];
+  } catch {
+    state.conversations = []; // history is a convenience, never block the UI on it
+  }
+  renderConversations();
+}
+
+/** Compact sidebar list: one row per conversation, title + message count. */
+function renderConversations() {
+  const list = dom.chatList;
+  list.replaceChildren();
+  dom.chatCount.textContent = String(state.conversations.length);
+
+  if (!state.conversations.length) {
+    list.appendChild(el("li", "chat-empty", "No saved chats yet."));
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const conversation of state.conversations) {
+    const title = conversation.title || "Untitled chat";
+    const count = Number(conversation.message_count) || 0;
+
+    const button = el("button", "chat-item");
+    button.type = "button";
+    button.title = title;
+    button.setAttribute("aria-label", `${title}, ${pluralise(count, "message")}`);
+    if (conversation.id === state.conversationId) button.setAttribute("aria-current", "true");
+    button.append(el("span", "chat-item-title", title), el("span", "chat-item-count", String(count)));
+    button.addEventListener("click", () => loadConversation(conversation.id));
+
+    const item = el("li");
+    item.appendChild(button);
+    frag.appendChild(item);
+  }
+  list.appendChild(frag);
+}
+
+/**
+ * Reopen a stored conversation: replay its messages and citations.
+ * @param {string} conversationId
+ */
+async function loadConversation(conversationId) {
+  if (state.streaming) stopStreaming();
+
+  let conversation;
+  try {
+    conversation = await apiJson(`${API}/conversations/${encodeURIComponent(conversationId)}`);
+  } catch (err) {
+    toast(err instanceof ApiError ? err.message : "Could not open that chat.", "error");
+    refreshConversations();
+    return;
+  }
+
+  state.conversationId = conversation.id || conversationId;
+  clearMessages();
+
+  const messages = Array.isArray(conversation.messages) ? conversation.messages : [];
+  for (const message of messages) {
+    if (message.role === "user") appendUserMessage(message.content || "");
+    else if (message.role === "assistant") appendStoredAnswer(message);
+  }
+
+  dom.chatTitle.textContent = conversation.title || "Chat";
+  dom.chatSub.textContent = pluralise(messages.length, "message");
+  refreshEmptyState();
+  renderConversations();
+  closeDrawer();
+  scrollToBottom(true);
+  dom.input.focus();
+}
+
+/**
+ * Render one assistant message read back from storage.
+ * @param {object} message stored message with `content` and `citations`
+ */
+function appendStoredAnswer(message) {
+  const citations = Array.isArray(message.citations) ? message.citations : [];
+  const shell = createAssistantShell();
+  threadEl().appendChild(shell.root);
+  shell.setAnswer(message.content || "");
+  shell.setCitations(citations);
+  shell.finish({ citations, message_id: message.id });
+}
+
+/* ==========================================================================
+   9. Samples
    ========================================================================== */
 
 async function refreshSamples() {
@@ -856,16 +939,11 @@ async function refreshSamples() {
     state.samples = [];
   }
 
-  const pending = state.samples.find((sample) => !sample.ingested) || state.samples[0] || null;
+  const pending = state.samples.find((sample) => sample.name === DEMO_SAMPLE) || state.samples[0] || null;
   state.sampleName = pending ? pending.name : null;
 
-  if (pending) {
-    dom.sampleBtnLabel.textContent = pending.ingested ? `Reload “${pending.title || pending.name}”` : "Load sample document";
-    dom.sampleHint.textContent = pending.description || pending.title || "";
-  } else {
-    dom.sampleBtnLabel.textContent = "Load sample document";
-    dom.sampleHint.textContent = "";
-  }
+  dom.sampleBtnLabel.textContent =
+    pending && pending.ingested ? "Reload sample document" : "Load sample document";
   dom.sampleBtn.hidden = state.samples.length === 0;
   refreshEmptyState();
 }
@@ -895,7 +973,7 @@ async function loadSample() {
 }
 
 /* ==========================================================================
-   9. Message rendering
+   10. Message rendering
    ========================================================================== */
 
 /**
@@ -975,6 +1053,19 @@ function buildCitationChip(index, citation) {
 }
 
 /**
+ * Map a cosine similarity onto a bar width.
+ *
+ * `score` is the raw dense cosine, and relevant passages cluster around
+ * 0.3-0.8 rather than spanning 0-1, so the bar is scaled over that band: a
+ * mid-range cosine fills the bar half way instead of looking like a failure.
+ * @param {number} score 0..1
+ * @returns {number} 0..100
+ */
+function relevanceBar(score) {
+  return Math.round(clamp((score - 0.25) / 0.6, 0, 1) * 100);
+}
+
+/**
  * The collapsible "Sources" panel for one answer.
  * @param {Array<object>} citations
  * @param {string} idPrefix
@@ -1025,12 +1116,14 @@ function buildSourceCard(citation, idPrefix) {
   scoreRow.appendChild(el("span", "", "relevance"));
   const track = el("span", "score-track");
   const fill = el("span", "score-fill");
-  fill.style.width = `${Math.round(score * 100)}%`;
+  fill.style.width = `${relevanceBar(score)}%`;
   track.appendChild(fill);
   scoreRow.appendChild(track);
-  const pct = el("span", "", `${Math.round(score * 100)}%`);
-  pct.title = score.toFixed(4);
-  scoreRow.appendChild(pct);
+  // A raw cosine, not a percentage: cosine similarity for a genuinely relevant
+  // passage usually lands between 0.3 and 0.8, so 0.45 must not read as a fail.
+  const value = el("span", "", score.toFixed(2));
+  value.title = `cosine similarity ${score.toFixed(4)}`;
+  scoreRow.appendChild(value);
   main.appendChild(scoreRow);
 
   const snippetText = String(citation.snippet || "").trim();
@@ -1218,10 +1311,6 @@ function createAssistantShell() {
       schedule();
     },
 
-    getText() {
-      return text;
-    },
-
     /**
      * Finish the message from a final payload.
      * @param {object} payload done-event or ChatResponse
@@ -1257,7 +1346,9 @@ function createAssistantShell() {
       if (citations.length) parts.push(pluralise(citations.length, "source"));
       if (payload.grounded === false) parts.push("not grounded");
       const latency = Number(payload.latency_ms);
-      if (Number.isFinite(latency) && latency > 0) parts.push(`${(latency / 1000).toFixed(1)}s`);
+      if (Number.isFinite(latency) && latency > 0) {
+        parts.push(latency < 1000 ? `${Math.round(latency)} ms` : `${(latency / 1000).toFixed(1)}s`);
+      }
       meta.textContent = parts.join(" · ");
 
       if (payload.degraded) {
@@ -1439,7 +1530,7 @@ function refreshEmptyState() {
 }
 
 /* ==========================================================================
-   10. Chat
+   11. Chat
    ========================================================================== */
 
 function scrollToBottom(force = false) {
@@ -1502,6 +1593,7 @@ async function runAnswer(question) {
   let citations = [];
   let donePayload = null;
   let streamError = null;
+  let sawToken = false;
 
   try {
     await streamChat(
@@ -1512,6 +1604,7 @@ async function runAnswer(question) {
           shell.setCitations(list);
         },
         onToken(chunk) {
+          sawToken = true;
           shell.appendToken(chunk);
         },
         onDone(event) {
@@ -1541,9 +1634,11 @@ async function runAnswer(question) {
     return;
   }
 
-  const streamingWorked = !streamError && (donePayload || shell.getText());
-  if (streamingWorked) {
-    shell.finish(donePayload || { citations });
+  // Text already reached the screen: the server persisted this turn, so
+  // re-POSTing the same question would store a duplicate. Finish from what
+  // arrived instead, and offer an explicit retry.
+  if (sawToken) {
+    finishStreamed(shell, donePayload, citations, streamError, question);
     finishTurn();
     return;
   }
@@ -1558,13 +1653,9 @@ async function runAnswer(question) {
     return;
   }
 
-  // Fall back to the non-streaming endpoint.
+  // Nothing streamed at all: only now is the non-streaming endpoint safe.
   try {
-    if (shell.getText()) {
-      toast("Streaming stopped early — finishing without streaming.", "warn", 4000);
-    } else {
-      toast("Streaming unavailable — retrying without it.", "warn", 4000);
-    }
+    toast("Streaming unavailable — retrying without it.", "warn", 4000);
     const data = await postJson(`${API}/chat`, payload, {
       timeout: CHAT_TIMEOUT_MS,
       signal: request.signal,
@@ -1586,11 +1677,62 @@ async function runAnswer(question) {
   }
 }
 
+/**
+ * Finish a message from a stream that produced text.
+ *
+ * The `done` frame carries the authoritative answer, so a guardrail override
+ * (a refusal) or a stripped citation becomes visible instead of leaving the
+ * raw streamed text on screen. Older backends omit `answer`; the streamed text
+ * then stands.
+ *
+ * @param {object} shell assistant message handle
+ * @param {object|null} donePayload the `done` frame, if it arrived
+ * @param {Array<object>} citations citations frame payload
+ * @param {Error|null} streamError error frame or transport failure, if any
+ * @param {string} question the question, for the retry action
+ */
+function finishStreamed(shell, donePayload, citations, streamError, question) {
+  // `answer` only exists on newer backends; without it the streamed text stands.
+  const final = donePayload && typeof donePayload.answer === "string" ? donePayload : null;
+  if (final) shell.setAnswer(final.answer);
+  shell.finish(donePayload || { citations });
+
+  // No `done` frame at all: the turn may be truncated, so say so and offer a retry.
+  if (!donePayload) {
+    toast(
+      streamError
+        ? `The stream ended early: ${streamError.message}`
+        : "The stream ended before the final frame — the text above may be incomplete.",
+      "warn",
+      5000,
+    );
+    addRetryAction(shell.root, question);
+  }
+}
+
+/**
+ * Append a Retry button to a finished message.
+ * @param {HTMLElement} root message element
+ * @param {string} question
+ */
+function addRetryAction(root, question) {
+  const actions = root.querySelector(".msg-actions");
+  if (!actions) return;
+  const retry = el("button", "action-btn is-on", "Retry");
+  retry.type = "button";
+  retry.addEventListener("click", () => {
+    root.remove();
+    runAnswer(question);
+  });
+  actions.appendChild(retry);
+}
+
 function finishTurn() {
   state.activeRequest = null;
   state.streaming = false;
   updateSendState();
   setComposerBusy(false);
+  refreshConversations(); // the new turn (and its title) belongs in the sidebar
 }
 
 /**
@@ -1602,10 +1744,6 @@ function sendQuestion(rawText) {
   if (!question) return;
   if (state.streaming) return;
 
-  if (!state.documents.length) {
-    toast("Load a document first — the sample document is one click away.", "warn");
-    return;
-  }
   if (question.length > MAX_QUESTION_CHARS) {
     toast(`Questions are limited to ${MAX_QUESTION_CHARS} characters.`, "warn");
     return;
@@ -1620,7 +1758,7 @@ function sendQuestion(rawText) {
 }
 
 /* ==========================================================================
-   11. Composer, keyboard and scrolling
+   12. Composer, keyboard and scrolling
    ========================================================================== */
 
 function autoGrowInput() {
@@ -1691,7 +1829,7 @@ function initComposer() {
 }
 
 /* ==========================================================================
-   12. Sidebar drawer (small screens)
+   13. Sidebar drawer (small screens)
    ========================================================================== */
 
 function openDrawer() {
@@ -1738,12 +1876,11 @@ function initDrawer() {
 }
 
 /* ==========================================================================
-   13. Boot
+   14. Boot
    ========================================================================== */
 
 function cacheDom() {
   dom.app = $("app");
-  dom.sidebar = $("sidebar");
   dom.sidebarClose = $("sidebar-close");
   dom.backdrop = $("backdrop");
   dom.menuBtn = $("menu-btn");
@@ -1752,6 +1889,8 @@ function cacheDom() {
   dom.healthModel = $("health-model");
   dom.healthMeta = $("health-meta");
   dom.newChat = $("new-chat");
+  dom.chatList = $("chat-list");
+  dom.chatCount = $("chat-count");
   dom.docList = $("doc-list");
   dom.docCount = $("doc-count");
   dom.dropzone = $("dropzone");
@@ -1761,7 +1900,6 @@ function cacheDom() {
   dom.uploadLabel = $("upload-label");
   dom.sampleBtn = $("sample-btn");
   dom.sampleBtnLabel = $("sample-btn-label");
-  dom.sampleHint = $("sample-hint");
   dom.messages = $("messages");
   dom.jumpBtn = $("jump-btn");
   dom.composer = $("composer");
@@ -1782,6 +1920,7 @@ function newChat() {
   state.conversationId = null;
   clearMessages();
   refreshEmptyState();
+  renderConversations(); // drop the active-chat highlight
   dom.chatTitle.textContent = "New chat";
   dom.chatSub.textContent = "Ask anything about your documents";
   closeDrawer();
@@ -1820,7 +1959,7 @@ async function boot() {
   setHealthLoading();
   refreshEmptyState();
 
-  await Promise.all([refreshHealth(), refreshDocuments(), refreshSamples()]);
+  await Promise.all([refreshHealth(), refreshDocuments(), refreshSamples(), refreshConversations()]);
   refreshEmptyState();
 }
 

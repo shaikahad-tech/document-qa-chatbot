@@ -150,7 +150,13 @@ class RAGPipeline:
         if injection_flags:
             logger.warning("possible prompt injection in question: %s", ", ".join(injection_flags))
 
-        cache_key = budget_key(clean_question, document_ids, self.store.count_chunks())
+        cache_key = budget_key(
+            clean_question,
+            document_ids,
+            self.store.corpus_version(),
+            self.settings.top_k if top_k is None else top_k,
+            float(self.settings.min_score),
+        )
         cached = self.cache.get(cache_key)
         if cached is not None:
             hit = self._persist_and_build(

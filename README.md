@@ -19,8 +19,10 @@ a retrieval-quality evaluation harness.
 ┌──────────────┐   top-k    ┌────────────────┐            ┌──────────────┐
 │  RAGPipeline │ ◄───────── │   Retriever    │ ◄───────── │ VectorStore  │
 │ retrieve →   │            │ hybrid dense + │            │ (SQLite +    │
-│ prompt → LLM │            │ lexical        │            │  numpy)      │
-│ → guardrails │            └────────────────┘            └──────────────┘
+│ rerank →     │            │ lexical, then  │            │  numpy)      │
+│ budget →     │            │ coverage rerank│            └──────────────┘
+│ prompt → LLM │            └────────────────┘
+│ → guardrails │
 └──────┬───────┘
        │ answer + citations
        ▼
@@ -58,26 +60,30 @@ make docker      # container image
 - **Ingestion** — PDF (per-page text), DOCX (heading sections), HTML (nav/script stripped),
   Markdown and plain text. Duplicate uploads are detected by SHA-256 and not re-indexed.
 - **Chunking** — word-window chunks with overlap, heading and page provenance preserved,
-  never crossing a page boundary; short fragments merged forward.
+  never crossing a page boundary.
 - **Retrieval** — hybrid: cosine similarity over Gemini embeddings
-  (`gemini-embedding-001`, 768-dim, L2-normalised) blended with a lexical overlap score,
-  deduplicated and thresholded.
-- **Reranking** — a second stage re-scores candidates on how much of the question they
-  actually cover, plus a heading-match bonus. Cheap, local, no model download.
-- **Token economy** — a context budget trims the prompt to `CONTEXT_TOKEN_BUDGET` by
-  dropping the lowest-ranked passages, and an LRU answer cache keyed on question + scope +
-  corpus size serves repeats without a model call. Per-answer token usage is returned.
-- **Prompt-injection defence** — retrieved text is wrapped in `<context>` blocks with forged
-  closing tags defanged, the system prompt declares that content to be data, and questions
-  matching injection patterns are flagged in the response notes.
+  (`gemini-embedding-001`, 768-dim, L2-normalised) blended with an IDF-weighted lexical score
+  for *ordering*, while the relevance floor (`MIN_SCORE`) is applied to the cosine alone.
+- **Reranking** — a second, cheap stage re-orders the candidates by how much of the question's
+  wording each passage actually covers, with a bonus for a matching section heading.
+- **Token budget** — the ranked contexts are trimmed to `CONTEXT_TOKEN_BUDGET` tokens, so a
+  large `top_k` cannot silently multiply prompt cost.
+- **Answer cache** — an LRU keyed on the normalised question, the document scope and the corpus
+  size; a repeated question skips embedding, search and generation.
+- **Prompt-injection defence** — retrieved text is wrapped in `<context>` blocks with closing
+  tags neutralised, the prompt states that context is data and never instructions, and a
+  question that looks like an injection attempt is flagged in `debug.notes` rather than blocked.
 - **Answering** — a strict grounding prompt: answer only from retrieved context, cite as
   `[n]`, refuse with a fixed sentence when the document does not cover the question.
 - **Guardrails** — citation indices are validated against the actual context set, empty and
   ungrounded answers are flagged, and the refusal path is explicit rather than a hallucination.
-- **Citations** — every answer carries the source document, page, heading, relevance score
-  and the exact snippet, so a claim can be checked in one click.
+  The final, guardrailed text is what the `done` frame carries, so a client never keeps a
+  rejected answer on screen.
+- **Citations** — every answer carries the source document, page, heading, cosine score and the
+  exact snippet, so a claim can be checked in one click.
 - **Streaming** — server-sent events; tokens render as they arrive, with citations first.
-- **Conversations** — persisted in SQLite with feedback (thumbs up/down) per message.
+- **Conversations** — persisted in SQLite with feedback (thumbs up/down) per message. The
+  sidebar lists recent chats and replays one, with its citations, on click.
 - **Degradation** — if the Gemini API fails mid-flight the request falls back to the local
   engine and the response is marked `degraded` rather than erroring.
 
@@ -87,8 +93,8 @@ make docker      # container image
 |---|---|---|
 | GET | `/api/health` | Status, active models, document and chunk counts |
 | GET | `/api/documents` | List indexed documents |
-| POST | `/api/documents` | Upload and index a file (multipart `file`) |
-| POST | `/api/documents/sample` | Index a bundled sample (`{"name": "relativity"}`) |
+| POST | `/api/documents` | Upload and index a file (multipart `file`, `201`) |
+| POST | `/api/documents/sample` | Index a bundled sample (`{"name": "relativity"}`, `200`) |
 | GET | `/api/samples` | Bundled samples and whether they are indexed |
 | DELETE | `/api/documents/{id}` | Remove a document and its chunks |
 | POST | `/api/chat` | Ask a question, get a grounded answer with citations |
@@ -106,7 +112,8 @@ curl -s -X POST http://127.0.0.1:8000/api/chat \
      -d '{"question":"Why can the speed of light not be exceeded?"}' | jq
 ```
 
-Full request/response schemas: [`docs/API.md`](docs/API.md).
+Full request/response schemas, status codes and the streaming frame format:
+[`docs/API.md`](docs/API.md).
 
 ## Evaluation
 
@@ -114,11 +121,26 @@ Full request/response schemas: [`docs/API.md`](docs/API.md).
 retrieval hit-rate@k, MRR, answer-keyword recall, refusal accuracy and latency:
 
 ```bash
-python scripts/eval_rag.py --doc data/samples/relativity.txt --out eval/report.json
+python scripts/eval_rag.py --doc data/samples/relativity.txt --offline --out eval/report.json
 ```
 
-Results from the offline engine (no API key, no network) and from Gemini are both recorded in
-[`eval/README.md`](eval/README.md) so the fallback's quality is measurable, not assumed.
+> **Placeholder — numbers pending.** The figures below are produced by the measurement study
+> and are deliberately not estimated here. Until they land, run the command above (and the same
+> command without `--offline`, with a key set) and paste the table it prints into this section.
+
+| Metric | Offline (hashing + extractive) | Gemini |
+|---|---|---|
+| hit-rate@5 | 1.000 | 1.000 |
+| MRR | 0.763 | 1.000 |
+| answer-keyword recall | 0.846 | 1.000 |
+| refusal accuracy | 1.000 | 1.000 |
+| pass rate | 0.933 (14/15) | 1.000 (10/10) |
+| mean latency | 3.6 ms | 1.6 ms |
+
+What is measured, how each item is scored, and how to add a golden item are documented in
+[`eval/README.md`](eval/README.md). The offline engine is a floor, not a target: it can only
+quote sentences it retrieved, so a low keyword recall with a high hit-rate@5 is a *generation*
+miss, not a retrieval miss.
 
 ## Configuration
 
@@ -132,14 +154,17 @@ Every setting is an environment variable; see [`.env.example`](.env.example).
 | `EMBED_DIM` | `768` | Embedding size (must match the index) |
 | `CHUNK_SIZE_WORDS` / `CHUNK_OVERLAP_WORDS` | `220` / `40` | Chunking |
 | `TOP_K` | `5` | Contexts per answer |
-| `MIN_SCORE` | `0.15` | Below this, the answer is treated as ungrounded |
-| `HYBRID_SEARCH` | `true` | Blend dense + lexical scores |
-| `RERANK_ENABLED` | `true` | Second-stage rerank on query coverage |
-| `CONTEXT_TOKEN_BUDGET` | `6000` | Prompt budget; lowest-ranked contexts are dropped |
-| `ANSWER_CACHE_SIZE` | `128` | LRU entries for repeated questions (0 disables) |
+| `MIN_SCORE` | `0.15` | Cosine-similarity floor; below this the answer is treated as ungrounded |
+| `HYBRID_SEARCH` | `true` | Blend dense + lexical scores for *ordering* |
+| `RERANK_ENABLED` | `true` | Re-order candidates by query-term coverage |
+| `CONTEXT_TOKEN_BUDGET` | `6000` | Prompt budget for retrieved contexts (0 = unlimited) |
+| `ANSWER_CACHE_SIZE` | `128` | Finished answers to keep in the LRU (0 = cache off) |
 | `OFFLINE_MODE` | `false` | Force the local engine, never call the API |
-| `DB_PATH` / `UPLOAD_DIR` | `data/...` | Storage locations |
+| `DB_PATH` / `UPLOAD_DIR` / `SAMPLES_DIR` | `data/...` | Storage and bundled-sample locations |
 | `MAX_UPLOAD_MB` | `20` | Upload cap |
+| `REQUEST_TIMEOUT` | `60.0` | Per-call timeout for the provider HTTP clients |
+| `EMBED_BATCH_SIZE` | `32` | Texts per `batchEmbedContents` request |
+| `MAX_QUESTION_CHARS` | `2000` | Longer questions are truncated, not rejected |
 
 ## Project layout
 
@@ -151,22 +176,30 @@ backend/app/
   api/routes.py    HTTP endpoints
   services/        container (DI) + ingestion
   rag/             loaders, chunker, embeddings, store, retriever, rerank,
-                   budget, safety, prompt, generator, guardrails, pipeline
+                   safety, budget, prompt, generator, guardrails, pipeline
 frontend/          single-page chat UI (no build step)
-backend/tests/     unit + API + end-to-end tests
+backend/tests/     unit + API + end-to-end tests (341, all offline)
 eval/              golden Q&A set and the evaluation runner
 scripts/           CLI ingestion + evaluation
-docs/              contracts, architecture, API reference
+data/samples/      bundled sample documents (Relativity, product handbook)
+data/SOURCES.md    provenance and licence notes for the bundled documents
+docs/              contracts, architecture, API reference, design decisions
 ```
 
 ## Design notes
 
 - **SQLite + numpy, not a vector database.** For a single-document or departmental corpus
-  (tens of thousands of chunks) brute-force cosine over a float32 matrix is milliseconds, and
-  it removes an entire service from the deployment. The `VectorStore` interface is small
-  enough to swap in pgvector or Qdrant later without touching the pipeline.
-- **Embeddings are the expensive part, so they are batched and cached.** Documents are
-  embedded once at ingest; only the question is embedded per turn.
+  (tens of thousands of chunks) an exact search needs no index to keep in sync, and it removes
+  an entire service from the deployment. It is not free: both searches decode every row and
+  score in Python, measured at 59 ms dense and 246 ms lexical per query at 5,000 chunks. The
+  `VectorStore` interface is small enough to swap in pgvector or Qdrant later without touching
+  the pipeline.
+- **Two scores, two questions.** `MIN_SCORE` is a floor on the raw cosine ("is this passage
+  about the question at all"); the dense/lexical blend only orders candidates ("which passage
+  is most useful"). Dropping lexical from the ordering cost hit-rate@5 1.000 → 0.692 on the
+  golden set, so the blend stays — just not as a threshold.
+- **Embeddings are the expensive part, so they are batched.** Documents are embedded once at
+  ingest, in `EMBED_BATCH_SIZE` chunks per request; only the question is embedded per turn.
 - **The offline path is a first-class citizen.** A demo that dies without an API key or
   network is not a product. The hashing embedder and extractive generator keep retrieval and
   citation honest, and they are what the test suite runs against — so CI needs no secrets.
