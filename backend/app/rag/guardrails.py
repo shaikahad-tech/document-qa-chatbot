@@ -58,15 +58,25 @@ def strip_invalid_citations(answer: str, n_contexts: int) -> tuple[str, list[str
         return answer, notes
 
     removed: list[int] = []
+    changed = False
 
     def _replace(match: re.Match[str]) -> str:
+        nonlocal changed
+        # ``int()`` refuses strings over ~4,300 digits, and a document can
+        # contain one: bound the length before converting so a hostile marker
+        # cannot turn a guardrail into a 500.
         indices = [
             int(number)
             for number in _GROUP_SEP_RE.split(match.group(1))
-            if _INDEX_RE.fullmatch(number.strip())
+            if _INDEX_RE.fullmatch(number.strip()) and len(number.strip()) <= 6
         ]
+        if not indices:
+            changed = True
+            return ""  # e.g. a 5,000-digit group: not a citation at all
         valid = [index for index in indices if 1 <= index <= n_contexts]
-        removed.extend(index for index in indices if not 1 <= index <= n_contexts)
+        dropped = [index for index in indices if not 1 <= index <= n_contexts]
+        removed.extend(dropped)
+        changed = changed or bool(dropped)
         if len(valid) == len(indices):
             return match.group(0)
         if not valid:
@@ -75,6 +85,8 @@ def strip_invalid_citations(answer: str, n_contexts: int) -> tuple[str, list[str
 
     cleaned = CITATION_RE.sub(_replace, answer)
 
+    if changed:
+        cleaned = _tidy(cleaned)
     if removed:
         unique = sorted(set(removed))
         notes.append(
@@ -118,8 +130,9 @@ def enforce(
     # that silently does nothing would be worse than no argument at all.
     best_score = max((context.score for context in contexts), default=0.0)
     if not contexts:
-        notes.append("no contexts supplied")
-    elif best_score <= min_score:
+        notes.append("no contexts supplied; refused instead of answering")
+        return REFUSAL, False, notes
+    if best_score <= min_score:
         notes.append(
             f"no context scored above min_score ({best_score:.4f} <= {min_score:.4f}); "
             "refused instead of answering"
@@ -137,13 +150,46 @@ def enforce(
 
 
 def _is_refusal(text: str) -> bool:
-    """True when ``text`` is (or starts with) the standard refusal."""
+    """True when ``text`` *is* the standard refusal.
+
+    A prefix match discarded real answers: "I could not find that in the
+    provided document, but the table on p. 4 lists 5 seats [1]" is exactly the
+    shape the prompt asks for (refusal plus what it did find), and it was being
+    reduced to a bare refusal with its content thrown away.
+
+    The refusal appearing anywhere *else* in the answer (mid-sentence, quoted,
+    followed by other sentences) also means the model found nothing.
+    """
     normalised = " ".join(text.split()).lower().rstrip(" .!")
-    return normalised.startswith(REFUSAL.lower().rstrip(" .!"))
+    target = REFUSAL.lower().rstrip(" .!")
+    if normalised == target:
+        return True
+    if normalised.startswith(target):
+        remainder = normalised[len(target) :].lstrip(" .,;:")
+        if not remainder:
+            return True
+        # "I could not find X, but the table lists Y" is the shape the prompt
+        # asks for when only part of the question is answerable: keep it.
+        if remainder.startswith(("but ", "however ", "although ")):
+            return False
+        return True
+    return target in normalised
 
 
 def _tidy(text: str) -> str:
-    """Repair spacing left behind by a removed marker."""
+    """Repair spacing left behind by a removed marker.
+
+    Only the gap where a marker was removed may be closed: a global
+    "delete whitespace before punctuation" pass merged "Alpha [9].Beta." into
+    "Alpha.Beta." and turned "Alpha([9]) beta." into "Alpha() beta.".
+    """
     tidied = _SPACE_RE.sub(" ", text)
-    tidied = _DANGLING_PUNCT_RE.sub(r"\1", tidied)
+    # An empty bracket pair left behind by a removed marker.
+    tidied = re.sub(r"\(\s*\)", "", tidied)
+    # Close the gap a marker left before punctuation: "Alpha ." -> "Alpha."
+    tidied = re.sub(r"\s+([.,;:!?])", r"\1", tidied)
+    # ...then restore the sentence break it may have closed up:
+    # "Alpha.Beta." -> "Alpha. Beta."
+    tidied = re.sub(r"([.,;:!?])(?=[A-Za-z])", r"\1 ", tidied)
+    tidied = _SPACE_RE.sub(" ", tidied)
     return tidied.strip()
