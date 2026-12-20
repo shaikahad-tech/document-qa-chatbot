@@ -215,7 +215,7 @@ whatever the server has stored.
 | End-to-end | Upload → index → ask → citations, including the unanswerable case |
 | Quality | `scripts/eval_rag.py` over a 15-question golden set (hit-rate@k, MRR, refusal accuracy) |
 
-`python -m pytest` runs **382 tests**, all offline. No test requires a network connection or an
+`python -m pytest` runs **589 tests**, all offline. No test requires a network connection or an
 API key. The `live` marker runs real-API smoke tests only when `GEMINI_API_KEY` is present.
 
 ## What I would do next

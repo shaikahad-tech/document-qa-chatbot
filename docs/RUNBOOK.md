@@ -20,7 +20,7 @@ Open <http://127.0.0.1:8000>. The sidebar shows a health chip: **Gemini live** o
 ```bash
 make install   # same as above, plus .env
 make run       # no --reload
-make test      # 382 tests, no network needed
+make test      # 589 tests, no network needed
 make eval      # offline retrieval-quality report (writes eval/report.json)
 ```
 
