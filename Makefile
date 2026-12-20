@@ -1,0 +1,44 @@
+.PHONY: help install run dev test eval lint clean docker docker-run ingest
+
+PY ?= python3
+PORT ?= 8000
+
+help:            ## Show this help
+	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
+
+install:         ## Create venv and install dependencies
+	$(PY) -m venv .venv
+	./.venv/bin/pip install --upgrade pip
+	./.venv/bin/pip install -r requirements.txt
+	@test -f .env || cp .env.example .env
+	@echo "Now put your GEMINI_API_KEY in .env"
+
+run:             ## Run the server
+	$(PY) -m uvicorn backend.app.main:app --host 127.0.0.1 --port $(PORT)
+
+dev:             ## Run with auto-reload
+	$(PY) -m uvicorn backend.app.main:app --host 127.0.0.1 --port $(PORT) --reload
+
+test:            ## Run the test suite
+	$(PY) -m pytest
+
+eval:            ## Run the RAG evaluation against the sample book
+	$(PY) scripts/eval_rag.py --doc data/samples/relativity.txt --out eval/report.json
+
+ingest:          ## Ingest the bundled samples into the local db
+	$(PY) scripts/ingest_cli.py data/samples/relativity.txt
+	$(PY) scripts/ingest_cli.py data/samples/product_handbook.md
+	$(PY) scripts/ingest_cli.py --list
+
+lint:            ## Compile-check every module
+	$(PY) -m compileall -q backend scripts
+
+clean:           ## Remove caches and local db
+	rm -rf .pytest_cache __pycache__ backend/**/__pycache__ eval/report.json
+	rm -f data/docqa.sqlite3 data/docqa.sqlite3-wal data/docqa.sqlite3-shm
+
+docker:          ## Build the container image
+	docker build -t document-qa-chatbot:latest .
+
+docker-run:      ## Run the container on $(PORT)
+	docker run --rm -p $(PORT):8000 --env-file .env -v $$(pwd)/data:/app/data document-qa-chatbot:latest

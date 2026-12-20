@@ -1,0 +1,143 @@
+"""Pydantic v2 schemas for the HTTP API.
+
+These are the wire format. They are deliberately separate from the internal
+dataclasses in `app.rag.types` so the retrieval layer can evolve without
+breaking clients.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+class DocumentMeta(BaseModel):
+    """Public metadata for an ingested document."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    filename: str
+    title: str
+    mime: str = "text/plain"
+    size_bytes: int = 0
+    pages: int = 0
+    chunk_count: int = 0
+    created_at: datetime = Field(default_factory=_now)
+    source: str = "upload"
+    status: Literal["ready", "processing", "failed"] = "ready"
+
+
+class DocumentList(BaseModel):
+    documents: list[DocumentMeta]
+    total_chunks: int = 0
+
+
+class Citation(BaseModel):
+    """A grounding reference. `index` is what the model writes as [n]."""
+
+    index: int
+    chunk_id: str
+    document_id: str
+    document_title: str
+    page: int | None = None
+    heading: str | None = None
+    snippet: str
+    score: float = 0.0
+
+
+class RetrievalDebug(BaseModel):
+    strategy: str = "hybrid"
+    embedder: str = ""
+    model: str = ""
+    candidates: int = 0
+    top_k: int = 0
+    min_score: float = 0.0
+    scores: list[float] = Field(default_factory=list)
+    latency_ms: int = 0
+
+
+class ChatRequest(BaseModel):
+    question: str = Field(..., min_length=1, max_length=4000)
+    document_ids: list[str] | None = Field(
+        default=None, description="Restrict retrieval to these documents. None = all."
+    )
+    conversation_id: str | None = None
+    top_k: int | None = Field(default=None, ge=1, le=20)
+    include_debug: bool = False
+
+    @field_validator("question")
+    @classmethod
+    def _strip(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("question must not be blank")
+        return cleaned
+
+
+class ChatResponse(BaseModel):
+    answer: str
+    citations: list[Citation] = Field(default_factory=list)
+    conversation_id: str
+    message_id: str
+    grounded: bool = True
+    refused: bool = False
+    degraded: bool = False
+    latency_ms: int = 0
+    usage: dict[str, Any] = Field(default_factory=dict)
+    debug: RetrievalDebug | None = None
+
+
+class Message(BaseModel):
+    id: str
+    role: Literal["user", "assistant"]
+    content: str
+    citations: list[Citation] = Field(default_factory=list)
+    created_at: datetime = Field(default_factory=_now)
+
+
+class Conversation(BaseModel):
+    id: str
+    title: str = "New conversation"
+    created_at: datetime = Field(default_factory=_now)
+    messages: list[Message] = Field(default_factory=list)
+
+
+class ConversationSummary(BaseModel):
+    id: str
+    title: str
+    created_at: datetime = Field(default_factory=_now)
+    message_count: int = 0
+
+
+class FeedbackRequest(BaseModel):
+    message_id: str
+    rating: Literal["up", "down"]
+    comment: str | None = Field(default=None, max_length=2000)
+
+
+class FeedbackResponse(BaseModel):
+    ok: bool = True
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok", "degraded"] = "ok"
+    version: str = "1.0.0"
+    llm_model: str = ""
+    embed_model: str = ""
+    embedder: str = ""
+    gemini_enabled: bool = False
+    documents: int = 0
+    chunks: int = 0
+    db: str = "ok"
+
+
+class ErrorResponse(BaseModel):
+    detail: str
+    code: str = "error"

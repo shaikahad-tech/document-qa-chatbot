@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "document-qa-chatbot"
+version = "1.0.0"
+description = "A retrieval-augmented chatbot that answers questions from your documents, with citations."
+requires-python = ">=3.11"
+license = { text = "MIT" }
+
+[tool.setuptools]
+packages = ["backend", "backend.app", "backend.app.api", "backend.app.rag", "backend.app.services"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+exclude = [".venv", "data"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+addopts = "-q --strict-markers"
+markers = [
+  "live: calls the real Gemini API (needs GEMINI_API_KEY)",
+  "slow: takes more than a couple of seconds",
+]

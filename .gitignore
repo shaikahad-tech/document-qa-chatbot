@@ -1,0 +1,28 @@
+# Secrets
+.env
+*.pem
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+
+# Runtime data
+data/*.sqlite3
+data/*.sqlite3-*
+data/uploads/*
+!data/uploads/.gitkeep
+logs/
+*.log
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/

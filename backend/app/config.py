@@ -1,0 +1,129 @@
+"""Application configuration.
+
+Everything is driven by environment variables so the same image runs in dev,
+CI and production. `.env` is loaded if present (never committed).
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+try:  # python-dotenv is a soft dependency: config must work without it
+    from dotenv import load_dotenv
+
+    load_dotenv(override=False)
+except Exception:  # pragma: no cover - dotenv is optional at runtime
+    pass
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _env_str(name: str, default: str) -> str:
+    value = os.getenv(name)
+    return value.strip() if value and value.strip() else default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    raw = os.getenv(name)
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _resolve(path_str: str) -> Path:
+    path = Path(path_str)
+    return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Immutable runtime settings."""
+
+    gemini_api_key: str | None = None
+    llm_model: str = "gemini-flash-latest"
+    embed_model: str = "gemini-embedding-001"
+    embed_dim: int = 768
+
+    chunk_size_words: int = 220
+    chunk_overlap_words: int = 40
+    top_k: int = 5
+    min_score: float = 0.15
+    hybrid_search: bool = True
+
+    host: str = "127.0.0.1"
+    port: int = 8000
+    log_level: str = "INFO"
+
+    db_path: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "docqa.sqlite3")
+    upload_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "uploads")
+    samples_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "samples")
+    max_upload_mb: int = 20
+
+    offline_mode: bool = False
+    request_timeout: float = 60.0
+    embed_batch_size: int = 32
+    max_question_chars: int = 2000
+
+    @property
+    def gemini_enabled(self) -> bool:
+        """True when we may call the Gemini API."""
+        return bool(self.gemini_api_key) and not self.offline_mode
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return self.max_upload_mb * 1024 * 1024
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        return cls(
+            gemini_api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or None,
+            llm_model=_env_str("LLM_MODEL", "gemini-flash-latest"),
+            embed_model=_env_str("EMBED_MODEL", "gemini-embedding-001"),
+            embed_dim=_env_int("EMBED_DIM", 768),
+            chunk_size_words=_env_int("CHUNK_SIZE_WORDS", 220),
+            chunk_overlap_words=_env_int("CHUNK_OVERLAP_WORDS", 40),
+            top_k=_env_int("TOP_K", 5),
+            min_score=_env_float("MIN_SCORE", 0.15),
+            hybrid_search=_env_bool("HYBRID_SEARCH", True),
+            host=_env_str("HOST", "127.0.0.1"),
+            port=_env_int("PORT", 8000),
+            log_level=_env_str("LOG_LEVEL", "INFO").upper(),
+            db_path=_resolve(_env_str("DB_PATH", "data/docqa.sqlite3")),
+            upload_dir=_resolve(_env_str("UPLOAD_DIR", "data/uploads")),
+            samples_dir=_resolve(_env_str("SAMPLES_DIR", "data/samples")),
+            max_upload_mb=_env_int("MAX_UPLOAD_MB", 20),
+            offline_mode=_env_bool("OFFLINE_MODE", False),
+            request_timeout=_env_float("REQUEST_TIMEOUT", 60.0),
+            embed_batch_size=_env_int("EMBED_BATCH_SIZE", 32),
+            max_question_chars=_env_int("MAX_QUESTION_CHARS", 2000),
+        )
+
+    def ensure_dirs(self) -> None:
+        for directory in (self.db_path.parent, self.upload_dir, self.samples_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+
+
+settings = Settings.from_env()
