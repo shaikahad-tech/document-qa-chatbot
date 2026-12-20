@@ -145,10 +145,11 @@ quality users actually see.
 
 ## In CI
 
-`.github/workflows/ci.yml` runs the offline suite after `python -m pytest`, but
-only when `data/samples/relativity.txt` is present in the checkout, and uploads
-`eval/rag_report.json` as the `rag-eval-report` artifact (also when the step
-fails, so the failure can be diagnosed). No secret is needed.
+`.github/workflows/ci.yml` runs the offline suite after `python -m pytest`, unconditionally (no
+path condition), with an explicit gate of `--min-pass-rate 0.7`, and writes the report to
+`eval/report.json` — which it then uploads as the `eval-report-<python-version>` artifact, also
+when the step fails, so a failure can be diagnosed. No secret is needed. The current offline
+run scores 0.933, so the gate has room for one failing item.
 
 The source document is public domain and can be fetched with:
 
@@ -174,7 +175,11 @@ network and no secrets — which is why they are the CI gate.
 | refusal accuracy (unanswerable) | **1.000** | **1.000** |
 | false-refusal rate (answerable) | **0.000** | **0.000** |
 | pass rate | **0.933** (14/15) | **1.000** (10/10) |
-| mean / p95 latency | 3.6 ms / 3.0 ms | 1.6 ms / 2.8 ms |
+| mean / p95 latency | ~4 ms / ~3 ms | ~4 ms / ~6 ms |
+
+The scoring numbers are deterministic. The latency columns are wall-clock on the machine that
+ran them and moved between 3.9 and 4.2 ms across three runs of the same command. Do not read
+them to two significant figures.
 
 ```bash
 python scripts/eval_rag.py --doc data/samples/relativity.txt --offline --out eval/report.json

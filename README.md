@@ -68,8 +68,9 @@ make docker      # container image
   wording each passage actually covers, with a bonus for a matching section heading.
 - **Token budget** — the ranked contexts are trimmed to `CONTEXT_TOKEN_BUDGET` tokens, so a
   large `top_k` cannot silently multiply prompt cost.
-- **Answer cache** — an LRU keyed on the normalised question, the document scope and the corpus
-  size; a repeated question skips embedding, search and generation.
+- **Answer cache** — an LRU keyed on the normalised question, the document scope, the corpus
+  *version* and the retrieval parameters (`top_k`, `min_score`); a repeated question skips
+  embedding, search and generation.
 - **Prompt-injection defence** — retrieved text is wrapped in `<context>` blocks with closing
   tags neutralised, the prompt states that context is data and never instructions, and a
   question that looks like an injection attempt is flagged in `debug.notes` rather than blocked.
@@ -124,18 +125,23 @@ retrieval hit-rate@k, MRR, answer-keyword recall, refusal accuracy and latency:
 python scripts/eval_rag.py --doc data/samples/relativity.txt --offline --out eval/report.json
 ```
 
-> **Placeholder — numbers pending.** The figures below are produced by the measurement study
-> and are deliberately not estimated here. Until they land, run the command above (and the same
-> command without `--offline`, with a key set) and paste the table it prints into this section.
+Measured with that command (offline engine, this machine): hit-rate@5 1.000, MRR 0.763,
+answer-keyword recall 0.846, refusal accuracy 1.000, pass rate 0.933 (14/15). Latencies are
+wall-clock and machine-dependent — the mean moved between 3.9 and 4.2 ms across runs here — while
+the retrieval and pass-rate numbers are deterministic.
 
-| Metric | Offline (hashing + extractive) | Gemini |
+| Metric | Offline, *Relativity* (15 items) | Offline, product handbook (10 items) |
 |---|---|---|
 | hit-rate@5 | 1.000 | 1.000 |
 | MRR | 0.763 | 1.000 |
 | answer-keyword recall | 0.846 | 1.000 |
 | refusal accuracy | 1.000 | 1.000 |
 | pass rate | 0.933 (14/15) | 1.000 (10/10) |
-| mean latency | 3.6 ms | 1.6 ms |
+| mean / p95 latency | ~4 ms / ~3 ms | ~4 ms / ~6 ms |
+
+Both columns are the **offline** engine. No Gemini-keyed run is recorded in this repository;
+run the command without `--offline` and with `GEMINI_API_KEY` set to measure that path. The
+second column is `--doc data/samples/product_handbook.md --golden eval/handbook_golden.json`.
 
 What is measured, how each item is scored, and how to add a golden item are documented in
 [`eval/README.md`](eval/README.md). The offline engine is a floor, not a target: it can only
@@ -166,7 +172,8 @@ Every setting is an environment variable; see [`.env.example`](.env.example).
 | `MAX_EXTRACTED_CHARS` | `8000000` | Same, measured on extracted text |
 | `REQUEST_TIMEOUT` | `60.0` | Per-call timeout for the provider HTTP clients |
 | `EMBED_BATCH_SIZE` | `32` | Texts per `batchEmbedContents` request |
-| `MAX_QUESTION_CHARS` | `4000` | Longer questions are truncated, not rejected |
+| `MAX_QUESTION_CHARS` | `4000` | Pipeline truncation limit; the API caps the field at 4000 too, so a longer question is a `422`, not a truncation |
+| `HOST` / `PORT` / `LOG_LEVEL` | `127.0.0.1` / `8000` / `INFO` | Bind address, port and log level |
 
 ## Project layout
 
@@ -180,7 +187,7 @@ backend/app/
   rag/             loaders, chunker, embeddings, store, retriever, rerank,
                    safety, budget, prompt, generator, guardrails, pipeline
 frontend/          single-page chat UI (no build step)
-backend/tests/     unit + API + end-to-end tests (341, all offline)
+backend/tests/     unit + API + end-to-end tests (382, all offline)
 eval/              golden Q&A set and the evaluation runner
 scripts/           CLI ingestion + evaluation
 data/samples/      bundled sample documents (Relativity, product handbook)
@@ -192,11 +199,12 @@ docs/              contracts, architecture, API reference, design decisions
 
 - **SQLite + numpy, not a vector database.** For a single-document or departmental corpus
   (tens of thousands of chunks) an exact search needs no index to keep in sync, and it removes
-  an entire service from the deployment. It is not free: both searches decode every row and
-  score in Python, measured at 0.9 ms dense and 0.3 ms lexical per query at 5,000 chunks
-  (from a cached matrix, after the fix that replaced the per-chunk loop). The
-  `VectorStore` interface is small enough to swap in pgvector or Qdrant later without touching
-  the pipeline.
+  an entire service from the deployment. It is not free: the search is brute force, but it is
+  vectorised — one immutable `(N, dim)` matrix and a term-posting index are cached per corpus
+  version and scored outside the store lock, so a query is one matrix-vector product plus one
+  posting-list walk. Measured at 5,000 × 768 chunks, warm index, median of 30 queries:
+  0.8–0.9 ms dense and 0.1–0.3 ms lexical per query. The `VectorStore` interface is small enough
+  to swap in pgvector or Qdrant later without touching the pipeline.
 - **Two scores, two questions.** `MIN_SCORE` is a floor on the raw cosine ("is this passage
   about the question at all"); the dense/lexical blend only orders candidates ("which passage
   is most useful"). Dropping lexical from the ordering cost hit-rate@5 1.000 → 0.692 on the

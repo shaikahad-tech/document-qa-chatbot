@@ -17,17 +17,19 @@ models in `backend/app/models.py`; this document describes what the handlers act
   "embedder": "gemini",
   "gemini_enabled": true,
   "documents": 1,
-  "chunks": 168,
+  "chunks": 189,
   "db": "ok"
 }
 ```
 
 `status` reflects the **store**, not the model provider: it is `degraded` only when the
 document/chunk counts cannot be read, in which case `db` is `"error"` and both counts are `0`.
+A dead store is not a healthy service, so the handler returns HTTP **503** in that case, with
+the same body.
+
 A deployment running on the offline engine (no key, or `OFFLINE_MODE=true`) reports
 `status: "ok"` with `gemini_enabled: false` and `embedder: "hashing"` — the offline engine is a
-supported mode, not a fault. The current handler returns HTTP `200` even when `db` is
-`"error"`; see *Known inconsistencies* at the end.
+supported mode, not a fault.
 
 ---
 
@@ -43,24 +45,26 @@ supported mode, not a fault. The current handler returns HTTP `200` even when `d
       "mime": "text/plain",
       "size_bytes": 186905,
       "pages": 87,
-      "chunk_count": 168,
+      "chunk_count": 189,
       "created_at": "2026-12-21T09:14:02Z",
       "source": "sample",
       "status": "ready"
     }
   ],
-  "total_chunks": 168
+  "total_chunks": 189
 }
 ```
+
+(The figures above are the bundled `relativity.txt`: 186,905 bytes, 87 pages, 189 chunks.)
 
 `source` is `upload` or `sample`. `status` is `ready` for anything indexed; `processing` and
 `failed` exist in the schema but ingestion is synchronous, so a document is only listed once
 it is fully indexed.
 
-`title` is derived from the file: the first heading, else the first non-empty line, else a
-title-cased filename stem. It is only as good as the document's opening line — the bundled
-plain-text *Relativity* file, for instance, opens with a cover page and is therefore titled
-`cover`.
+`title` is derived from the file: the first heading, else the first non-front-matter line,
+else a title-cased filename stem. Front-matter artefacts (`cover`, `contents`, bare page
+numbers) and very short lines are skipped, so the bundled plain-text *Relativity* file — whose
+first line is `cover` — is titled `Relativity: The Special and General Theory`.
 
 ## `POST /api/documents`
 
@@ -69,9 +73,10 @@ plain-text *Relativity* file, for instance, opens with a cover page and is there
 | Status | Meaning |
 |---|---|
 | 201 | Indexed; body is the document object |
-| 400 | No filename, empty file, unreadable content, or an unsupported extension |
+| 400 | No filename, empty file, or unreadable content |
 | 409 | *(not used)* — a duplicate upload returns 201 with the existing record |
-| 413 | Larger than `MAX_UPLOAD_MB` |
+| 413 | Larger than `MAX_UPLOAD_MB` (default 10 MB) |
+| 415 | Extension not in `.pdf .txt .md .markdown .html .htm .docx` (`code: unsupported_media_type`) |
 
 Duplicates are detected by the SHA-256 of the bytes: re-uploading an identical file returns the
 existing document record instead of indexing it twice.
@@ -123,7 +128,8 @@ live in `data/SOURCES.md`, outside `SAMPLES_DIR`, so they are never offered for 
 ```
 
 Deletes the document row and, by foreign-key cascade, its chunk rows (vectors are stored on
-those rows). `404` if the id is unknown. The uploaded bytes in `UPLOAD_DIR` are **not** removed.
+those rows). `404` if the id is unknown. The uploaded bytes are also unlinked from
+`UPLOAD_DIR`, after the resolved path is checked to be inside that directory.
 
 ---
 
@@ -139,9 +145,10 @@ those rows). `404` if the id is unknown. The uploaded bytes in `UPLOAD_DIR` are 
 }
 ```
 
-`question` is 1–4000 characters and is stripped; the server additionally truncates it to
-`MAX_QUESTION_CHARS` (default 2000) rather than rejecting it. `top_k` is 1–20. A blank or
-whitespace-only question is rejected by request validation before the handler runs.
+`question` is 1–4000 characters and is stripped. The HTTP schema caps it at 4000 and the
+pipeline truncates to `MAX_QUESTION_CHARS` (default 4000), so the truncation is unreachable
+over HTTP: 3,999 characters returns `200`, 4,001 returns `422`. `top_k` is 1–20. A blank or
+whitespace-only question is a `400` from the route, not a validation error.
 
 Response:
 
@@ -180,8 +187,10 @@ list order is not the score order.
 Flags:
 
 - `grounded=false` — the answer is a refusal, or nothing cleared `MIN_SCORE`.
-- `refused=true` — the document does not contain the answer; the answer is the fixed refusal
-  sentence and `grounded` is `false`.
+- `refused=true` — the document does not contain the answer; the answer is a refusal sentence
+  and `grounded` is `false`. With nothing indexed at all the answer is a longer variant that
+  also tells the caller to upload a document (`"…No documents have been indexed yet, …"`),
+  not the plain fixed sentence.
 - `degraded=true` — the Gemini call failed during this request and the answer came from the
   offline extractive engine instead. A deployment that has no key at all answers from the
   extractive engine too, but does **not** set `degraded`; use `gemini_enabled` from
@@ -194,7 +203,7 @@ Flags:
   "strategy": "hybrid",
   "embedder": "gemini",
   "model": "gemini-flash-latest",
-  "candidates": 20,
+  "candidates": 5,
   "top_k": 5,
   "min_score": 0.15,
   "scores": [0.62, 0.58, 0.41, 0.33, 0.21],
@@ -262,8 +271,9 @@ Returns the conversation with its messages in chronological order:
 ```
 
 Each stored assistant message carries only the citations its answer actually referenced (all of
-them if the answer cited nothing), with 240-character snippets — narrower than the 400-character
-snippet on the `POST /api/chat` response. `404` if the id is unknown.
+them if the answer cited nothing). Snippets are capped at the same 240 characters
+(`pipeline.SNIPPET_CHARS`, plus a trailing `...` when trimmed) as the `POST /api/chat`
+response, because both are built by `pipeline.citation_payloads`. `404` if the id is unknown.
 
 ## `POST /api/feedback`
 
@@ -275,8 +285,8 @@ snippet on the `POST /api/chat` response. `404` if the id is unknown.
 { "ok": true }
 ```
 
-`rating` is `up` or `down`; `comment` is optional (max 2000 characters). An unknown
-`message_id` returns `400`.
+`rating` is `up` or `down` (anything else is a `422`); `comment` is optional (max 2000
+characters). An unknown `message_id` returns `404 not_found`.
 
 ---
 
@@ -285,27 +295,15 @@ snippet on the `POST /api/chat` response. `404` if the id is unknown.
 Non-2xx responses use FastAPI's shape plus a `code`:
 
 ```json
-{ "detail": "Unsupported file type .exe. Supported types: .docx, .htm, .html, .markdown, .md, .pdf, .txt.", "code": "bad_request" }
+{ "detail": "Unsupported file type .exe. Supported types: .docx, .htm, .html, .markdown, .md, .pdf, .txt.", "code": "unsupported_media_type" }
 ```
 
 | Status | `code` | When |
 |---|---|---|
-| 400 | `bad_request` | Empty upload, unreadable document, unsupported extension, unknown sample name, feedback for an unknown message |
-| 404 | `not_found` | Unknown document, conversation or sample |
-| 413 | `payload_too_large` | Upload over `MAX_UPLOAD_MB` |
-| 422 | `validation_error` | Schema violation: missing/blank/oversized `question`, `top_k` out of range, bad `rating` |
+| 400 | `bad_request` | Empty upload, missing filename, unreadable document, unknown sample name, blank question |
+| 404 | `not_found` | Unknown document, conversation, sample, or feedback `message_id` |
+| 413 | `payload_too_large` | Upload over `MAX_UPLOAD_MB`; a non-upload `/api/` body over 1 MB |
+| 415 | `unsupported_media_type` | Upload extension outside `.pdf .txt .md .markdown .html .htm .docx` |
+| 422 | `validation_error` | Schema violation: missing or oversized `question` (over 4000 characters), more than 50 `document_ids`, `top_k` out of range, bad `rating` |
 | 500 | `internal_error` | Unexpected server error (details logged, never returned) |
-| 503 | `service_unavailable` | The answering pipeline raised (retrieval, generation or persistence) |
-
-## Known inconsistencies
-
-These are code bugs, not intended behaviour; they are listed here so a client is not surprised.
-Each is being fixed in the backend.
-
-| Endpoint | Today | Intended |
-|---|---|---|
-| `POST /api/documents` | Unsupported extension ⇒ `415 unsupported_media_type` | matches |
-| `POST /api/chat` | Blank/whitespace question ⇒ `400 bad_request` | matches |
-| `GET /api/health` | Dead store ⇒ `200` with `status:"degraded"`, `db:"error"` | `503` with the same body |
-| `POST /api/chat` vs `GET /api/conversations/{id}` | Different citation lists (all retrieved vs cited-only) and snippet lengths for the same turn | One list, one snippet length |
-| `POST /api/chat`, `POST /api/chat/stream` | Offline (keyless) answers report `degraded:false` | `degraded:true`, matching the extractive engine |
+| 503 | `service_unavailable` | The answering pipeline raised (retrieval, generation or persistence), or `GET /api/health` cannot reach the store |

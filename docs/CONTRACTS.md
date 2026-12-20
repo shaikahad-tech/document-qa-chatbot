@@ -9,32 +9,36 @@ without updating `docs/CONTRACTS.md` and the call sites.
 `chunk_overlap_words`, `top_k`, `min_score`, `hybrid_search`,
 `rerank_enabled`, `context_token_budget`, `answer_cache_size`, `host`, `port`,
 `log_level`, `db_path: Path`, `upload_dir: Path`, `samples_dir: Path`,
-`max_upload_mb`, `offline_mode`, `request_timeout`, `embed_batch_size`,
+`max_upload_mb`, `max_chunks_per_document`, `max_extracted_chars`,
+`offline_mode`, `request_timeout`, `embed_batch_size`,
 `max_question_chars`; properties `gemini_enabled`, `max_upload_bytes`;
 methods `from_env()` and `ensure_dirs()`.
 
 Defaults that matter elsewhere: `min_score=0.15`, `top_k=5`,
 `rerank_enabled=True`, `context_token_budget=6000`, `answer_cache_size=128`,
 `chunk_size_words=220`, `chunk_overlap_words=40`, `embed_batch_size=32`,
-`max_question_chars=2000`.
+`max_upload_mb=10`, `max_chunks_per_document=4000`,
+`max_extracted_chars=8000000`, `max_question_chars=4000` (the HTTP schema in
+`app/models.py` also caps `question` at 4000, so the pipeline truncation is
+unreachable through the API).
 
 ## app/rag/types.py
 `Page(text, number, heading)`, `Chunk(text, ordinal, page, heading, id,
 document_id)`, `RetrievedChunk(chunk_id, document_id, document_title, text,
-ordinal, page, heading, score, dense_score, lexical_score, rerank_score)`,
-`Usage(prompt_tokens, completion_tokens, total_tokens, model)` with
-`.to_dict()`, `GeneratedAnswer(text, usage, model, degraded)`,
+ordinal, page, heading, score, dense_score, lexical_score, rank_score,
+rerank_score)`, `Usage(prompt_tokens, completion_tokens, total_tokens, model)`
+with `.to_dict()`, `GeneratedAnswer(text, usage, model, degraded)`,
 `AnswerResult(answer, contexts, usage, grounded, degraded, latency_ms,
-refused, notes)`.
+refused, notes, message_id, conversation_id, retrieval_debug)`.
 
 `RetrievedChunk` has **no** `to_dict()` — only `Usage` does; the API layer
-builds citation payloads in `pipeline._citation_payloads`.
+builds citation payloads with `pipeline.citation_payloads`.
 
 `RetrievedChunk.score` is the raw dense cosine similarity and is what
 `min_score` is applied to. `dense_score` and `lexical_score` are the two
-component scores, `rerank_score` is the coverage blend written by
-`rerank.rerank()`. Ordering uses the dense/lexical blend and `rerank_score`;
-neither is a floor.
+component scores, `rank_score` is the dense/lexical blend used for ordering,
+and `rerank_score` is the coverage blend written by `rerank.rerank()`. Neither
+ordering score is a floor.
 
 ## app/rag/loaders.py
 ```python
@@ -90,6 +94,7 @@ class VectorStore:
     def get_document_by_sha256(self, sha256: str) -> dict | None
     def delete_document(self, document_id: str) -> bool
     def count_chunks(self) -> int
+    def corpus_version(self) -> int
     def all_chunks(self, document_ids: list[str] | None = None) -> list[dict]
     def search(self, vector: list[float], top_k: int = 5,
                document_ids: list[str] | None = None,
@@ -105,11 +110,14 @@ class VectorStore:
     def add_feedback(self, message_id: str, rating: str, comment: str | None) -> None
 ```
 SQLite, `check_same_thread=False`, WAL, vectors stored as float32 BLOB. One
-connection and one `RLock`; every method takes the lock, so reads serialise as
-well as writes. `add_message` raises `ValueError` for an unknown conversation
-and `add_feedback` for an unknown message.
+connection and one `RLock`; every write takes the lock for its whole
+transaction, while reads of the corpus are served from an immutable snapshot
+(`_CorpusIndex`: one `(N, dim)` matrix plus term postings, rebuilt when
+`corpus_version()` moves) that is scored **outside** the lock. `add_message`
+raises `ValueError` for an unknown conversation and `add_feedback` for an
+unknown message.
 `dict` shapes for documents: `{id, filename, title, mime, size_bytes, pages,
-chunk_count, created_at, source, status}`. Conversations:
+chunk_count, created_at, source, status, sha256, stored_path}`. Conversations:
 `{id, title, created_at, updated_at, message_count}`. Messages:
 `{id, conversation_id, role, content, citations, created_at}`.
 
@@ -128,12 +136,14 @@ lexical` (written to `rank_score`), sorted desc, truncated to `top_k`. Never
 raises on an empty index: returns `[]`.
 
 `last_debug()` is request-scoped state on a process-wide object, so it is only
-trustworthy on the thread that just called `retrieve()`.
+trustworthy on the thread that just called `retrieve()`. The pipeline does not
+read it back: `pipeline._retrieve` builds a debug dict for its own call and
+carries it on `AnswerResult.retrieval_debug`.
 
 ## app/rag/rerank.py
 ```python
 def coverage(question_terms: set[str], text: str) -> float
-def rerank(question: str, contexts: list[RetrievedChunk], top_n: int | None = None) -> list[RetrievedChunk]
+def rerank(question: str, contexts: list[RetrievedChunk]) -> list[RetrievedChunk]
 ```
 Second-stage re-ordering by query-term coverage:
 `rerank_score = 0.65 * normalised retrieval score + 0.35 * coverage`, plus
@@ -152,8 +162,8 @@ still answered from the context.
 
 ## app/rag/budget.py
 ```python
-def estimate_tokens(text: str) -> int
-def budget_key(question: str, document_ids: list[str] | None, corpus_size: int) -> str
+def budget_key(question: str, document_ids: list[str] | None, corpus_version: int,
+               top_k: int = 0, min_score: float = 0.0) -> str
 def fit_contexts(contexts: list[RetrievedChunk], budget_tokens: int) -> tuple[list[RetrievedChunk], int]
 class AnswerCache:
     def __init__(self, maxsize: int = 128) -> None
@@ -161,13 +171,16 @@ class AnswerCache:
     def put(self, key: str, result: AnswerResult) -> None
     def clear(self) -> None
 ```
+`estimate_tokens` is **not** defined here: `budget` re-imports it from
+`chunker` for its own use, and it is absent from `budget.__all__`.
+
 `fit_contexts` keeps the highest-ranked contexts that fit (24 tokens of framing
 per context, ~4 characters per token) and always keeps at least one, truncating
 it if a single context is over budget. `AnswerCache` is an LRU keyed on
-`budget_key` — normalised question, document scope and corpus chunk count — so
-the key has no corpus *version*: deleting one document and ingesting another
-with the same chunk count can serve a stale answer. The cache is not locked, and
-`clear()` is never called.
+`budget_key` — normalised question, document scope, corpus **version**, `top_k`
+and `min_score` — so any ingest or delete changes every key. It takes a
+`threading.Lock` in `get`/`put`/`clear`/`__len__`; `clear()` is never called by
+the application.
 
 ## app/rag/prompt.py
 ```python
@@ -227,9 +240,10 @@ class RAGPipeline:
 `answer()` consults `AnswerCache` and applies `rerank` + `fit_contexts`;
 `stream_answer()` streams the raw model text and then yields the guardrailed
 `answer` in the `done` frame, which is what a client should render. Both write
-the user and assistant messages when `persist` is true, and both leave
-`last_message_id` / `last_conversation_id` on the instance — request-scoped
-state on a shared object, so read them on the calling thread only.
+the user and assistant messages when `persist` is true, and both return the ids
+on the result (`AnswerResult.message_id` / `.conversation_id`) — nothing
+request-scoped is stored on the shared pipeline object, so concurrent requests
+cannot read each other's ids.
 
 ## app/services/ingest.py
 ```python
@@ -264,10 +278,12 @@ outside that directory and therefore never listed as a sample.
 | GET | /conversations/{id} | – | Conversation |
 | POST | /feedback | FeedbackRequest | FeedbackResponse |
 
-Status codes as returned today: unsupported extension and empty upload `400`,
-oversized upload `413`, unknown sample `404`, unknown document/conversation
-`404`, schema violation `422`, pipeline failure `503`, unknown message on
-feedback `400`. `415` exists in `ERROR_CODES` but is never raised.
+Status codes as returned today: empty upload, missing filename and blank
+question `400`, oversized upload `413`, unsupported extension `415
+unsupported_media_type`, unknown sample/document/conversation and unknown
+feedback message `404`, schema violation (missing or oversized `question`,
+more than 50 `document_ids`, `top_k` out of range, bad `rating`) `422`, pipeline
+failure and an unreachable store on `/health` `503`.
 
 ## app/main.py
 `create_app(settings: Settings | None = None) -> FastAPI`; lifespan builds the

@@ -1,3 +1,5 @@
+# Lint and test tooling only; requirements.txt is the runtime set.
+# Pinned: `ruff` decides whether CI's lint step passes, so an unpinned
+# `ruff>=0.17` can turn a green build red without a code change.
 pytest==8.3.4
-ruff>=0.17
-vulture>=2.14
+ruff==0.17.8

@@ -1,9 +1,13 @@
 .env
 .git
+.github
 .venv
 __pycache__
 *.pyc
 data/*.sqlite3*
 data/uploads/*
 .pytest_cache
-eval/report.json
+.ruff_cache
+# Generated reports are build output, not image content.
+eval/report*.json
+eval/rag_report.json

@@ -146,7 +146,7 @@ class RequestContextMiddleware:
             except ValueError:
                 declared = 0
             if declared > MAX_JSON_BODY_BYTES:
-                await _too_large(scope, receive, send)
+                await _too_large(scope, receive, send_wrapper)
                 return
 
             received = 0
@@ -243,6 +243,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title="Document Q&A",
+        # A 307 on a mutating DELETE is a redirect the client may replay; the
+        # API answers 404 for a trailing slash instead.
+        redirect_slashes=False,
         version=API_VERSION,
         description="Upload documents and ask grounded questions about them.",
         lifespan=_lifespan(cfg),

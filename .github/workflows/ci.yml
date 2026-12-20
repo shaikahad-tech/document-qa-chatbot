@@ -34,11 +34,14 @@ jobs:
       - name: Tests (no network, no API key)
         run: python -m pytest -q
 
-      - name: Retrieval quality gate (offline engine)
+      # Explicit gate: the pass rate must stay at or above 0.70. The current
+      # offline run scores 0.933 (14/15), so there is headroom for one item.
+      - name: Retrieval quality gate (offline engine, pass rate >= 0.70)
         run: |
           python scripts/eval_rag.py \
             --doc data/samples/relativity.txt \
             --offline \
+            --min-pass-rate 0.7 \
             --out eval/report.json
 
       - name: Upload evaluation report
@@ -53,8 +56,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+
       - name: Build image
         run: docker build -t document-qa-chatbot:ci .
+
+      # No bind mount: the image runs as uid 10001 and owns /app/data itself.
       - name: Container answers its health check
         run: |
           docker run -d --name qa -p 8000:8000 -e OFFLINE_MODE=true document-qa-chatbot:ci
@@ -62,5 +68,13 @@ jobs:
             if curl -fsS http://127.0.0.1:8000/api/health > /dev/null; then break; fi
             sleep 2
           done
-          curl -fsS http://127.0.0.1:8000/api/health | tee /dev/stderr | grep -q '"status"'
-          docker rm -f qa
+          curl -fsS http://127.0.0.1:8000/api/health | tee /dev/stderr \
+            | python -c "import json,sys; d=json.load(sys.stdin); sys.exit(0 if d['status']=='ok' and d['db']=='ok' else 1)"
+
+      - name: Container logs
+        if: always()
+        run: docker logs qa || true
+
+      - name: Remove container
+        if: always()
+        run: docker rm -f qa || true

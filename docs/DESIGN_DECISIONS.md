@@ -13,12 +13,13 @@ at the top end. A `(20000, 768)` float32 matrix is 61 MB, and keeping it in one 
 service to deploy, a second source of truth to keep in sync, and a class of bug (index drift
 after delete) that simply cannot occur here.
 
-**Cost.** O(n) query time, and the current implementation pays more than it should: both
-searches decode every row and score in Python under the store's lock. Measured at 5,000 chunks:
-**0.9 ms dense and 0.3 ms lexical per query** (~1.2 ms hybrid, from a cached matrix). Before
-that fix the same measurement was 59 ms and 246 ms, which is what forced the change. The 20,000-chunk
-figure has not been measured; a single matrix multiply over 20,000 × 768 would be ~15 ms, but
-that is not what the code does today.
+**Cost.** O(n) query time, but a cheap O(n): the corpus is cached as one immutable `(N, dim)`
+float32 matrix plus a term-posting index, rebuilt only when the corpus version changes, and
+scored outside the store lock. Measured at 5,000 × 768 chunks, warm index, median of 30
+queries: **0.8–0.9 ms dense and 0.1–0.3 ms lexical** (well under 2 ms for the pair). The
+20,000-chunk figure has not been measured; a single matrix multiply of 20,000 × 768 is ~15 ms
+of arithmetic, and that is the operation the code performs, so the extrapolation is plausible
+— but it is an extrapolation, not a benchmark.
 
 **Would change my mind.** More than ~100k chunks, multi-tenant filtering at scale, or a need
 for ANN recall tuning. The `VectorStore` interface is a small set of methods, so swapping in
@@ -44,8 +45,9 @@ is absolute and cosine-only; "which of these passages is most useful" is relativ
 Conflating them was a measured regression, not a matter of taste.
 
 **Cost.** Two searches per query, one extra normalisation, a weight to tune, and two numbers to
-keep straight in the code and the docs. Both passes now read a cached corpus index, so
-neither is a bottleneck (0.9 ms dense, 0.3 ms lexical at 5k chunks).
+keep straight in the code and the docs. Both passes read a cached corpus index and score
+outside the lock, so neither is a bottleneck (well under 1 ms each at 5k chunks — the lexical
+pass is the cheaper of the two).
 
 **Would change my mind.** A cross-encoder over the top 20 would beat both signals for ordering
 and is still the biggest single quality win available.
@@ -105,7 +107,7 @@ in-flight answer instead of racing it.
 **Decision.** One HTML file, one CSS file, one ES module.
 
 **Why.** The whole point is that `git clone && pip install && uvicorn` runs it. A bundler
-adds a Node toolchain to a Python project for a single screen of UI. The module is ~1,900
+adds a Node toolchain to a Python project for a single screen of UI. The module is 1,994
 lines and readable end to end.
 
 **Cost.** No component model, and no type safety in the client. Acceptable at this size;
@@ -124,13 +126,12 @@ tokens while still carrying a complete argument. The token budget makes a large 
 incapable of silently multiplying cost, the answer cache turns a repeated question into one
 lookup, and per-answer usage is reported so the cost of a change is visible rather than guessed.
 
-**Cost.** Two more knobs, and a cache whose key is the question, the document scope and the
-corpus chunk count — no corpus *version*, so a delete followed by an ingest that lands on the
-same chunk count can serve a stale answer with citations that no longer exist.
+**Cost.** Two more knobs, and a cache keyed on the question, the document scope, the corpus
+**version**, `top_k` and `min_score`. Any ingest or delete bumps the version and therefore
+invalidates every entry, which is the price of never serving a stale answer.
 
-**Next.** A corpus generation counter in the cache key (bumped in `add_document` /
-`delete_document`), and dropping chunks whose score is far below the top hit — a fixed `top_k`
-is still wasteful when one passage is obviously right.
+**Next.** Dropping chunks whose score is far below the top hit — a fixed `top_k` is still
+wasteful when one passage is obviously right.
 
 ## 9. Treat the document as untrusted input
 
@@ -162,7 +163,7 @@ costs a hijacked answer.
 | Two `xfail(strict=True)` markers | `tests/test_safety_budget_rerank.py` | They pinned a gap that is now closed (cache key includes corpus version, `top_k` and `min_score`). |
 | An answer-inequality assertion | `tests/test_safety_budget_rerank.py` | It compared two outputs of a fake that returns a fixed string — it could never fail for the right reason. |
 
-## 12. The floor and the ordering are different questions
+## 10. The floor and the ordering are different questions
 
 **Decision.** `RetrievedChunk.score` is the raw dense cosine and `MIN_SCORE` filters on it.
 Ordering uses a separate blend, `rank_score = 0.75 * dense + 0.25 * normalised lexical`,

@@ -8,11 +8,16 @@ breaking clients.
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 API_VERSION = "1.0.0"
+
+#: Default and hard ceiling for ``GET /api/conversations/{id}`` message paging.
+#: A 10,000-message conversation was 5.6 MB of JSON in one response.
+MESSAGE_PAGE_DEFAULT = 200
+MESSAGE_PAGE_MAX = 1000
 
 
 def _now() -> datetime:
@@ -66,22 +71,48 @@ class RetrievalDebug(BaseModel):
     notes: list[str] = Field(default_factory=list)
 
 
+#: One document id in a chat request filter: a non-blank string, nothing else.
+DocumentId = Annotated[str, Field(strict=True, min_length=1)]
+
+
 class ChatRequest(BaseModel):
-    question: str = Field(..., max_length=4000)
-    document_ids: list[str] | None = Field(
+    """One question.
+
+    Every field is strict: ``top_k: "5"``, ``top_k: 2.0``, ``top_k: true``,
+    ``include_debug: "yes"`` and ``document_ids: [""]`` were all coerced into
+    something plausible, so a client with a bug got a 200 and a silently
+    different retrieval instead of a 422. Pydantic's lax mode converts those;
+    strict mode does not, and ``document_ids`` additionally rejects blank ids
+    (an empty string matches no document, which silently changes the filter
+    from "these documents" to "none of them").
+    """
+
+    question: str = Field(..., max_length=4000, strict=True)
+    document_ids: list[DocumentId] | None = Field(
         default=None,
         max_length=50,
         description="Restrict retrieval to these documents. None = all.",
     )
-    conversation_id: str | None = None
-    top_k: int | None = Field(default=None, ge=1, le=20)
-    include_debug: bool = False
+    conversation_id: str | None = Field(default=None, min_length=1, strict=True)
+    top_k: int | None = Field(default=None, ge=1, le=20, strict=True)
+    include_debug: bool = Field(default=False, strict=True)
 
     @field_validator("question")
     @classmethod
     def _strip(cls, value: str) -> str:
         """Normalise whitespace; a blank question is a 400 from the route."""
         return value.strip()
+
+    @field_validator("document_ids")
+    @classmethod
+    def _clean_document_ids(cls, value: list[str] | None) -> list[str] | None:
+        """Strip each id and reject blanks, so a filter never means "nothing"."""
+        if value is None:
+            return None
+        cleaned = [document_id.strip() for document_id in value]
+        if any(not document_id for document_id in cleaned):
+            raise ValueError("document_ids must not contain blank ids")
+        return cleaned
 
 
 class ChatResponse(BaseModel):
@@ -110,6 +141,12 @@ class Conversation(BaseModel):
     title: str = "New conversation"
     created_at: datetime = Field(default_factory=_now)
     messages: list[Message] = Field(default_factory=list)
+    #: Messages in the whole conversation, not only the returned window.
+    total_messages: int = 0
+    #: The window that was returned, so a client can page without guessing.
+    limit: int = MESSAGE_PAGE_DEFAULT
+    offset: int = 0
+    has_more: bool = False
 
 
 class ConversationSummary(BaseModel):
@@ -120,9 +157,11 @@ class ConversationSummary(BaseModel):
 
 
 class FeedbackRequest(BaseModel):
-    message_id: str
+    """Thumbs up/down on one answer (strict, for the same reason as ChatRequest)."""
+
+    message_id: str = Field(..., min_length=1, strict=True)
     rating: Literal["up", "down"]
-    comment: str | None = Field(default=None, max_length=2000)
+    comment: str | None = Field(default=None, max_length=2000, strict=True)
 
 
 class FeedbackResponse(BaseModel):
@@ -147,7 +186,7 @@ class ErrorResponse(BaseModel):
 
 
 class SampleRequest(BaseModel):
-    name: str = Field(..., min_length=1, max_length=200)
+    name: str = Field(..., min_length=1, max_length=200, strict=True)
 
 
 class SampleInfo(BaseModel):

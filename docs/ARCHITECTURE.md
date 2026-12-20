@@ -85,19 +85,22 @@ regression:
   `rerank_score`. No model download, no network.
 
 Why brute force: the target corpus is thousands to low tens of thousands of chunks, so an exact
-dot product needs no ANN index to keep in sync. It is not free, though: `store.search()` and
-`store.keyword_search()` each decode **every** vector/text row and loop in Python, and both run
-from a cached corpus index (built once per corpus version, outside the lock). Measured on the
-review machine: **0.9 ms dense and 0.3 ms lexical
-per query at 5,000 chunks** (~305 ms per hybrid query, holding the lock throughout). The
-20,000-chunk figure has not been measured; scaling the Python loops linearly suggests roughly
-1.2 s, which is an extrapolation, not a benchmark.
+dot product needs no ANN index to keep in sync. It is not free, but it is vectorised rather
+than a Python loop: `store._corpus()` caches one immutable snapshot per corpus version — a
+single `(N, dim)` float32 matrix plus a term-posting dict — and `_CorpusIndex.dense_scores()`
+is one `matrix @ query`; the lexical pass walks only the postings of the query's terms. Both
+score **outside** the store lock (the lock is held only to fetch and to write). Measured on
+5,000 × 768 chunks, warm index, median of 30 queries: **0.8–0.9 ms dense, 0.1–0.3 ms lexical,
+under 2 ms for the pair**. The 20,000-chunk figure has not been measured; a single matmul of
+that size should stay in the low tens of milliseconds, but that is an extrapolation, not a
+benchmark.
 
 `budget.fit_contexts` then trims the ranked contexts to `CONTEXT_TOKEN_BUDGET` tokens
 (default 6000, ~4 characters per token plus 24 tokens of framing per context), dropping the
 lowest-ranked ones and always keeping at least one. `budget.AnswerCache` is a small LRU
-(`ANSWER_CACHE_SIZE`, default 128) keyed on the normalised question, the document scope and the
-corpus chunk count, so a repeated question skips embedding, search and generation.
+(`ANSWER_CACHE_SIZE`, default 128) keyed on the normalised question, the document scope, the
+corpus **version** (`store.corpus_version()`), `top_k` and `min_score`, so a repeated question
+skips embedding, search and generation, while any ingest or delete invalidates every entry.
 
 ## Answer path
 
@@ -136,7 +139,7 @@ untrusted input:
 | Gemini generation error / timeout | Up to `MAX_ATTEMPTS = 3` attempts with exponential backoff (0.5 s, 1 s), then an extractive answer with `degraded=true` |
 | Empty index | Immediate refusal, no model call |
 | Client disconnects mid-stream | The stream generator is closed; nothing is persisted, because `_persist` runs after the last token |
-| Store write fails | Logged as a warning; the response carries `message_id: ""` and the turn is missing from the conversation |
+| Store write fails | The exception propagates out of `pipeline._persist` and `routes._chat` maps it to `503 service_unavailable`; a turn that was never written is never reported as a success |
 
 Degrading rather than raising is a deliberate product decision: a support engineer asking a
 question during an API outage should get *something checkable*, not a 500.
@@ -150,9 +153,10 @@ health endpoint is what tells the two apart. The UI therefore keys its offline b
 
 ```sql
 documents(id PK, filename, title, mime, size_bytes, pages, chunk_count,
-          created_at, source, status, sha256)
+          created_at, source, status, sha256, stored_path)
 chunks(id PK, document_id FK→documents ON DELETE CASCADE, ordinal, page,
        heading, text, vector BLOB)
+corpus_generation(id PK CHECK (id = 1), generation INTEGER)
 conversations(id PK, title, created_at, updated_at)
 messages(id PK, conversation_id FK→conversations ON DELETE CASCADE,
          role, content, citations JSON, created_at)
@@ -162,9 +166,14 @@ feedback(id PK, message_id FK→messages ON DELETE CASCADE, rating, comment, cre
 Indexes: `chunks(document_id)`, `chunks(document_id, ordinal)`,
 `messages(conversation_id, created_at)`, `feedback(message_id)`.
 
+`documents.stored_path` is the on-disk copy of the upload, unlinked on delete and on ingest
+failure (only when it resolves inside `UPLOAD_DIR`). `corpus_generation` holds one counter that
+`add_document` and `delete_document` bump and `store.corpus_version()` reads; it is what both
+the corpus snapshot and the answer cache key on.
+
 Vectors are float32 little-endian blobs, L2-normalised at write time, so cosine similarity is a
-plain dot product. A `token_count` column was removed: it held a word count that nothing read.
-nothing reads it — the token budget re-estimates from the text. WAL mode, `busy_timeout=5000`
+plain dot product. (A `token_count` column was removed: it held a word count that nothing read,
+and the token budget re-estimates from the text.) WAL mode, `busy_timeout=5000`
 and `foreign_keys=ON` are set at open; one connection and one `RLock` serve the whole process.
 The lock guards connection access, not scoring: the dense matrix and the term postings are
 immutable per corpus version and are scored outside it, so a long query no longer blocks a
@@ -206,7 +215,7 @@ whatever the server has stored.
 | End-to-end | Upload → index → ask → citations, including the unanswerable case |
 | Quality | `scripts/eval_rag.py` over a 15-question golden set (hit-rate@k, MRR, refusal accuracy) |
 
-`python -m pytest` runs **377 tests**, all offline. No test requires a network connection or an
+`python -m pytest` runs **382 tests**, all offline. No test requires a network connection or an
 API key. The `live` marker runs real-API smoke tests only when `GEMINI_API_KEY` is present.
 
 ## What I would do next
@@ -214,9 +223,5 @@ API key. The `live` marker runs real-API smoke tests only when `GEMINI_API_KEY` 
 - Cross-encoder re-ranking of the top 20 candidates — the coverage re-ranker in `rerank.py` is a
   cheap stand-in, not a substitute.
 - Query rewriting for conversational follow-ups ("what about the second one?").
-- A single matrix multiply for the dense search, and a cached token index for the lexical one,
-  instead of a Python loop per row.
 - pgvector/Qdrant backend behind the existing `VectorStore` interface for >100k chunks.
 - Per-user document scoping and auth, if this became multi-tenant.
-- A corpus generation counter in the answer-cache key, so deleting a document cannot serve a
-  stale answer for a different corpus with the same chunk count.

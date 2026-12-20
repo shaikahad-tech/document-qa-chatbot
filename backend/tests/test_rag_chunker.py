@@ -58,11 +58,49 @@ def test_chunk_text_respects_size_budget() -> None:
     assert all(len(chunk.split()) <= 50 for chunk in chunks)
 
 
-def test_chunk_text_survives_degenerate_overlap() -> None:
-    """An overlap >= size must still make progress and terminate."""
-    chunks = chunk_text(" ".join(_words(20)), size_words=5, overlap_words=5)
-    assert len(chunks) > 1
-    assert all(len(chunk.split()) <= 5 for chunk in chunks)
+def test_chunk_text_rejects_an_overlap_as_large_as_the_window() -> None:
+    """``overlap >= size`` is a configuration error, not something to clamp.
+
+    It used to be clamped to ``size - 1`` so the loop made progress, which
+    re-emits almost the whole window on every step: a 10,000-word page at
+    220/220 became 9,781 chunks (215x the text) before the ingest chunk cap
+    noticed. Failing loudly is the only way the operator finds out.
+    """
+    with pytest.raises(ValueError) as excinfo:
+        chunk_text(" ".join(_words(20)), size_words=5, overlap_words=5)
+    message = str(excinfo.value)
+    assert "overlap_words (5)" in message
+    assert "size_words (5)" in message
+
+    with pytest.raises(ValueError):
+        chunk_text(" ".join(_words(20)), size_words=5, overlap_words=9)
+
+
+def test_a_ten_thousand_word_page_at_220_220_is_rejected_not_multiplied() -> None:
+    """The audit's degenerate case: 10,000 words at 220/220 was 9,781 chunks."""
+    page = Page(text=" ".join(f"w{index}" for index in range(10_000)), number=1)
+
+    with pytest.raises(ValueError):
+        chunk_pages([page], size_words=220, overlap_words=220)
+
+    # One word less of overlap is still a valid (if wasteful) geometry.
+    chunks = chunk_pages([page], size_words=220, overlap_words=219)
+    assert 40 <= len(chunks) <= 10_000
+
+
+def test_chunk_pages_rejects_a_bad_window_before_reading_any_page() -> None:
+    """Validation happens up front, so it cannot depend on the pages given."""
+    with pytest.raises(ValueError):
+        chunk_pages([], size_words=10, overlap_words=10)
+    with pytest.raises(ValueError):
+        chunk_pages([], size_words=0, overlap_words=0)
+
+
+def test_a_negative_overlap_is_clamped_to_zero() -> None:
+    """A negative overlap is meaningless but harmless; it means "no overlap"."""
+    assert chunk_text(" ".join(_words(20)), size_words=10, overlap_words=-5) == chunk_text(
+        " ".join(_words(20)), size_words=10, overlap_words=0
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -166,6 +204,24 @@ def test_short_tail_merges_only_the_words_it_adds() -> None:
     assert all(len(chunk.text.split()) <= 40 for chunk in chunks)
     words = [word for chunk in chunks for word in chunk.text.split()]
     assert words == _words(49)
+
+
+def test_a_genuine_repeat_at_the_seam_is_not_deleted() -> None:
+    """Only the overlap may be dropped from a merged tail, never real text.
+
+    A repetitive page (table rows, a chorus, log lines) repeats words across the
+    seam. Stripping the longest common run instead of exactly ``overlap_words``
+    deleted the tail entirely: 35 words became one 30-word chunk with five
+    source words gone. Here the window is 30 and the overlap 10, so the 5-word
+    tail is new text and must survive, in order, once.
+    """
+    words = [f"p{index % 5}" for index in range(35)]
+
+    chunks = chunk_pages([Page(text=" ".join(words), number=1)], size_words=30, overlap_words=10)
+
+    recovered = [word for chunk in chunks for word in chunk.text.split()]
+    assert recovered == words, "a source word was lost or reordered"
+    assert sum(len(chunk.text.split()) for chunk in chunks) == 35
 
 
 def test_short_first_chunk_of_page_is_kept() -> None:

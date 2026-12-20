@@ -6,7 +6,8 @@ Design constraints (frozen in ``docs/CONTRACTS.md``):
   citation anchor, so crossing a page boundary would make ``p. 12`` a lie;
 * ``ordinal`` is global and 0-based, so the store can order chunks cheaply;
 * windows overlap so a sentence cut in half is still retrievable from the
-  neighbouring chunk;
+  neighbouring chunk, and the overlap must be strictly smaller than the window
+  (see :func:`_window` -- a degenerate geometry is rejected, not clamped);
 * a chunk with fewer than :data:`MIN_CHUNK_WORDS` words is merged into the
   previous chunk *of the same page* (or kept, if it is the first of its page),
   because a 4-word tail retrieves badly and wastes a vector slot. Merging adds
@@ -54,22 +55,45 @@ def _bound_length(text: str, limit: int = MAX_CHUNK_CHARS) -> list[str]:
     return [text[i : i + limit] for i in range(0, len(text), limit)]
 
 
+def _window(size_words: int, overlap_words: int) -> tuple[int, int]:
+    """Validate one window geometry, returning ``(size, overlap)``.
+
+    ``overlap_words >= size_words`` used to be clamped to ``size - 1`` so the
+    loop still made progress. That clamp is a silent 200x blow-up: a 10,000
+    word page at 220/220 became 9,781 chunks (215x the text) and only the
+    ingest chunk cap stopped it. The geometry is configuration, not input, so a
+    nonsense value is rejected here instead of being degraded into something
+    that looks like it worked.
+
+    A negative overlap is clamped to 0 (a zero-overlap window is well defined
+    and harmless); a window smaller than one word is rejected too.
+    """
+    size = int(size_words)
+    overlap = int(overlap_words)
+    if size < 1:
+        raise ValueError(f"size_words must be at least 1, got {size_words!r}")
+    overlap = max(0, overlap)
+    if overlap >= size:
+        raise ValueError(
+            f"overlap_words ({overlap}) must be smaller than size_words ({size}): "
+            "an overlap as large as the window re-emits almost the whole window "
+            "on every step, multiplying the stored text by about size_words"
+        )
+    return size, overlap
+
+
 def chunk_text(text: str, size_words: int = 220, overlap_words: int = 40) -> list[str]:
     """Split ``text`` into overlapping word windows.
 
-    Returns ``[]`` for blank input. The windows always make forward progress,
-    even for nonsense arguments such as ``overlap_words >= size_words``.
+    Returns ``[]`` for blank input. Raises :class:`ValueError` when the window
+    geometry is nonsense (``overlap_words >= size_words``, ``size_words < 1``).
     """
+    size, overlap = _window(size_words, overlap_words)
     words = (text or "").split()
     if not words:
         return []
 
-    size = max(1, int(size_words))
-    overlap = max(0, int(overlap_words))
-    if overlap >= size:
-        # Guarantee progress: never step by zero or backwards.
-        overlap = max(0, size - 1)
-    step = max(1, size - overlap)
+    step = size - overlap
 
     if len(words) <= size:
         return _bound_length(" ".join(words))
@@ -92,19 +116,20 @@ def chunk_pages(
     overlap_words: int = 40,
 ) -> list[Chunk]:
     """Chunk every page of a document, preserving page provenance."""
+    size, overlap = _window(size_words, overlap_words)
     chunks: list[Chunk] = []
     ordinal = 0
 
     for page in pages:
         if not page.text or not page.text.strip():
             continue
-        windows = chunk_text(page.text, size_words=size_words, overlap_words=overlap_words)
+        windows = chunk_text(page.text, size_words=size, overlap_words=overlap)
         page_chunks = [
             Chunk(text=window, ordinal=0, page=page.number, heading=page.heading)
             for window in windows
         ]
         for chunk in _merge_short_chunks(
-            page_chunks, size_words=size_words, overlap_words=overlap_words
+            page_chunks, size_words=size, overlap_words=overlap
         ):
             chunk.ordinal = ordinal
             ordinal += 1

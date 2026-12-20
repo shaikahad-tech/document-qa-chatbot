@@ -4,6 +4,12 @@ An adversarial pass was run against the running service (offline mode, ~70 malfo
 requests, hostile documents, resource-exhaustion attempts). This file records what was
 found, what was fixed, and what is knowingly still open.
 
+**Provenance.** The request-level counts and mutation numbers below (~70 malformed requests,
+55 hand-mutations, 45 caught) were recorded during the review passes that produced them. They
+have **not** been re-run for this revision, and re-running them needs the pre-patch tree for
+the "fails against unpatched code" claim. What has been re-checked here is every statement
+about current behaviour, against the code and against the running service.
+
 ## What held up
 
 - **SQL injection:** every query is parameterised. `'; DROP TABLE documents;--`,
@@ -30,7 +36,7 @@ found, what was fixed, and what is knowingly still open.
 | 3 | **`.docx` zip bomb.** An 85 KB file expanded to 20 MB and pinned a worker for 50 s; nothing bounded decompression before `python-docx` parsed it. | The archive's `ZipInfo` sizes and compression ratio are checked before parsing (`>50 MB` or `>100:1` is refused). Measured: 57 KB bomb now rejected in 0.0 s. |
 | 4 | **Orphaned files.** Rejected uploads and deleted documents left their bytes on disk. | Bytes are hashed before writing (duplicates never reach disk), the stored path is recorded, and the file is unlinked on ingest failure, on duplicate race and on delete — only after resolving the path and confirming it is inside `UPLOAD_DIR`. |
 | 5 | **Unbounded JSON bodies and document scope.** A 30 MB JSON body was read; 40,000 `document_ids` were accepted and became a 40,000-placeholder `IN (…)`. | Content-Length is rejected with 413 above 1 MB for non-upload `/api/` routes; `document_ids` is capped at 50 (422). |
-| 6 | **Citation guardrail bypass.** `\d{1,3}` ignored `[1234]`, and a document writing `[2]` produced a real citation. | The shared pattern accepts any integer and splits groups on commas; bracketed numbers inside retrieved text are rewritten to `(n)` so a document cannot fabricate a citation. |
+| 6 | **Citation guardrail bypass.** `\d{1,3}` ignored `[1234]`, and a document writing `[2]` produced a real citation. | The guardrail's patterns (`CITATION_RE`, `_INDEX_RE`) accept any integer and split groups on commas; bracketed numbers inside retrieved text are rewritten to `(n)` so a document cannot fabricate a citation. `pipeline._INDEX_IN_GROUP_RE` still caps at `\d{1,3}` when it extracts the cited indices for the response — a latent inconsistency, not an exploitable one: `enforce()` runs first and strips every out-of-range index, so `[1234]` is removed and `[1, 1234]` becomes `[1]` (verified). |
 | 7 | **A 100 KB `message_id`** was written to the log with a traceback. | Unknown ids are checked first and return 404 without a traceback. |
 
 ## Still open, by design or for lack of scope
@@ -54,11 +60,13 @@ found, what was fixed, and what is knowingly still open.
 
 ```bash
 OFFLINE_MODE=true python -m uvicorn backend.app.main:app --port 8099
-python -m pytest backend/tests/test_security.py -v
+python -m pytest backend/tests/test_security.py -v      # 16 tests
 ```
 
-`backend/tests/test_security.py` pins each fix above; every test was checked against the
-unpatched code, where it fails.
+`backend/tests/test_security.py` (16 tests) pins fixes 1–6. Fix 7 is pinned by
+`test_feedback_for_an_unknown_message_is_404` in `backend/tests/test_api_chat.py` — that file
+is where the feedback route is exercised. The "fails against the unpatched code" check was
+made during the original pass and is not reproducible from this tree alone.
 
 ---
 
@@ -79,16 +87,16 @@ quality (by hand-mutation), security, docs/packaging, and a fuzz/soak suite. Fix
 | one corrupt vector blob disabled retrieval for the entire corpus | malformed blobs are skipped and logged |
 | `/api/chat/stream` on an empty corpus emitted no `citations` frame | frame order now holds on every path |
 | a failed persist on that path returned 500 instead of 503 | wrapped like every other write |
-| every 500 dropped the keep-alive socket without `Connection: close` | the middleware no longer re-raises after the response started |
+| every 500 dropped the keep-alive socket without `Connection: close` | **partly open:** the global handler returns a JSON `ErrorResponse` for an unhandled error, but `RequestContextMiddleware` still re-raises a generic exception and no `Connection: close` header is set anywhere in the app |
 | a 9.9 MB nested-HTML upload cost 534 MB RSS and 19 s | markup is rejected above 200,000 tags before parsing |
 | a lone surrogate in `document_ids` crashed the cache key (503) | encoded with `surrogatepass` |
-| a stalled client held a worker indefinitely (slowloris) | 60 s body-read timeout → 408 |
+| a stalled client held a worker indefinitely (slowloris) | 60 s body-read timeout (`BODY_READ_TIMEOUT_SECONDS`) → 408 |
 | `rm db.sqlite3` while running was invisible to health | health pings the store and checks the file exists → 503 |
-| SIGTERM with one stalled upload never exited | `timeout_graceful_shutdown=10` |
+| SIGTERM with one stalled upload never exited | **not in this tree:** no `timeout_graceful_shutdown` is configured (neither the image `CMD` nor `make run` passes one), so the finding is unmitigated here |
 | unguarded `sessionStorage` read left the composer permanently busy | guarded; the only unguarded storage access in the client |
 | grouped `[1, 2]` markers rendered as dead text, not chips | the client parses groups |
 | a refusal displayed "Sources 5" for passages it said it could not find | sources are hidden on a refusal |
-| vulnerable `pypdf`, `python-multipart`, starlette | upgraded to 6.19.0 / 0.0.31 / 0.49.3 |
+| vulnerable `pypdf`, `python-multipart`, starlette | upgraded to 6.19.0 / 0.0.31 / 0.49.3 (see the advisory note below — those versions have since been flagged themselves) |
 
 ## Test quality, measured rather than assumed
 
@@ -117,3 +125,19 @@ against the unpatched code.
   you deploy under real load.
 - **Ingest is GIL-bound** (157 ms of event-loop lag on a 5 MB upload). A process pool is
   the fix; not worth the complexity at this scale.
+
+## Known dependency advisories (measured 2026-12-21)
+
+`pip-audit -r requirements.txt` over the pinned runtime set (32 resolved packages) reports
+advisories against four of them:
+
+| package | pinned | advisories | first fixed version |
+|---|---|---|---|
+| `pypdf` | 6.19.0 | 18 | 6.20.0 |
+| `starlette` | 0.49.3 | 5 | 1.0.1 |
+| `python-dotenv` | 1.0.1 | 1 | 1.2.2 |
+| `pytest` | 8.3.4 | 1 | 9.0.3 |
+
+`pypdf` is the PDF parser on the untrusted-input path, so that row matters most. CI does **not**
+gate on `pip-audit`: on this pin set the step fails, and the fix is a dependency bump, not a
+code change. Treat the table as a to-do, not as an accepted risk.
