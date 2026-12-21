@@ -31,3 +31,9 @@ markers = [
   "live: calls the real Gemini API (needs GEMINI_API_KEY)",
   "slow: takes more than a couple of seconds",
 ]
+
+# Vercel builds this repository with its FastAPI preset, which needs to be
+# told where the ASGI app lives: the app is a package under backend/, not a
+# main.py at the repository root.
+[tool.vercel]
+entrypoint = "backend.app.main:app"

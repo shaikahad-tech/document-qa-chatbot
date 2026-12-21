@@ -139,9 +139,19 @@ reader are unaffected, because they read chunk text from Postgres.
    ```
    npx vercel env add DATABASE_URL production   # the Neon string
    npx vercel env add GEMINI_API_KEY production # from aistudio.google.com/apikey
+   npx vercel env add UPLOAD_DIR production     # /tmp/docqa-uploads
    ```
 
+   Attaching Neon from the project's **Storage** tab sets `DATABASE_URL` for
+   you, which is easier than copying the string by hand.
+
+   `UPLOAD_DIR` matters: the default is `data/uploads` inside the deployment,
+   which is read-only. `/tmp` is the one writable path a function has.
+
 4. **Deploy**: `npx vercel deploy --prod`.
+
+Vercel's FastAPI preset finds the app through `[tool.vercel] entrypoint` in
+`pyproject.toml`; there is no separate serverless handler to maintain.
 
 The schema creates itself on first boot — `VectorStore.init_schema` is
 idempotent and runs on every start, so there is no migration step.
