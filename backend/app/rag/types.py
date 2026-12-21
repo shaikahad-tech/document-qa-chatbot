@@ -6,8 +6,20 @@ cheap to construct inside tight loops (thousands of chunks per document).
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any
+
+#: One word in any script, shared by the embedder, word search and answerer so they
+#: all see the same words. Vowel signs and accents are combining marks, which
+#: ``\\w`` leaves out: without them a Hindi word falls apart into consonants.
+#: shortcut: Chinese, Japanese and Thai have no spaces, so a phrase counts as one
+#: word; use a real segmenter if those languages matter.
+_MARKS = "".join(
+    char for char in map(chr, range(0x300, 0x10000)) if unicodedata.category(char)[0] == "M"
+)
+WORD_RE = re.compile(rf"(?:[^\W_]|[{_MARKS}\u200c\u200d])+")
 
 
 @dataclass
@@ -111,6 +123,18 @@ class GeneratedAnswer:
     degraded: bool = False
     truncated: bool = False
     finish_reason: str = ""
+
+
+@dataclass(frozen=True)
+class StreamOutcome:
+    """How one streamed answer ended: the *return value* of ``Generator.stream``.
+
+    Returned rather than stored on the generator, which every request shares.
+    """
+
+    model: str = ""
+    degraded: bool = False
+    truncated: bool = False
 
 
 @dataclass

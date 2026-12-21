@@ -6,6 +6,8 @@ Public surface, in pipeline order::
     chunker      -> Page objects become overlapping, page-scoped Chunks
     embeddings   -> Embedder (Gemini, or deterministic hashing offline)
     store        -> VectorStore: sqlite3 + numpy, documents/chunks/chat/feedback
+    intent       -> small talk and follow-up detection
+    overview     -> whole-document questions: summaries, authors, suggestions
     retriever    -> hybrid dense + lexical search with dedup and diagnostics
     prompt       -> strict grounding prompt and numbered context blocks
     generator    -> Gemini REST, with an extractive offline fallback

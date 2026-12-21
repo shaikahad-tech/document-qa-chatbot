@@ -82,6 +82,61 @@ def _window(size_words: int, overlap_words: int) -> tuple[int, int]:
     return size, overlap
 
 
+def _split_keeping_breaks(text: str) -> list[tuple[str, str]]:
+    """Every word with the whitespace before it: a space, or the line breaks.
+
+    A line break is meaning in a menu, a price table or a CV. Collapsing all
+    whitespace turned a twelve-line menu into one 61-word run that
+    :func:`app.rag.sentences.split_units` could not break up, so no question
+    matched a line and the answer was a refusal.
+    """
+    pairs: list[tuple[str, str]] = []
+    breaks = 0
+    previous = ""
+    for index, line in enumerate((text or "").split("\n")):
+        words = line.split()
+        if not words:
+            breaks = 2  # a blank line is a paragraph break
+            continue
+        if index and pairs and not _is_wrapped(previous, line):
+            breaks = max(breaks, 1)
+        for position, word in enumerate(words):
+            # No break to keep means a wrapped line, which continues the sentence.
+            joined = position or (not breaks and pairs)
+            pairs.append((" " if joined else "\n" * breaks, word))
+            breaks = 0
+        previous = line
+    return pairs
+
+
+#: Below this, a line that runs on is a short entry rather than a wrapped one.
+WRAP_WIDTH = 55
+
+
+def _is_wrapped(line: str, following: str) -> bool:
+    """True when the break between the two lines only exists because of the margin.
+
+    A plain-text book is hard-wrapped at some width, and those breaks fall in
+    the middle of sentences: keeping them would cut every sentence into pieces.
+    A menu line or a table row is short and starts something new, so its break
+    is real. A long line that neither finishes a sentence nor is followed by a
+    new one is a wrap.
+    """
+    line = line.rstrip()
+    return (
+        len(line) >= WRAP_WIDTH
+        and not line.endswith((".", "!", "?", ":", ";", '"', "\u201d", "-", "|"))
+        and following[:1].islower()
+    )
+
+
+def _join(pairs: list[tuple[str, str]]) -> str:
+    """The words back into text; the first one never carries a separator."""
+    return "".join(
+        (separator if index else "") + word for index, (separator, word) in enumerate(pairs)
+    )
+
+
 def chunk_text(text: str, size_words: int = 220, overlap_words: int = 40) -> list[str]:
     """Split ``text`` into overlapping word windows.
 
@@ -89,21 +144,21 @@ def chunk_text(text: str, size_words: int = 220, overlap_words: int = 40) -> lis
     geometry is nonsense (``overlap_words >= size_words``, ``size_words < 1``).
     """
     size, overlap = _window(size_words, overlap_words)
-    words = (text or "").split()
+    words = _split_keeping_breaks(text)
     if not words:
         return []
 
     step = size - overlap
 
     if len(words) <= size:
-        return _bound_length(" ".join(words))
+        return _bound_length(_join(words))
 
     chunks: list[str] = []
     start = 0
     total = len(words)
     while start < total:
         end = min(start + size, total)
-        chunks.extend(_bound_length(" ".join(words[start:end])))
+        chunks.extend(_bound_length(_join(words[start:end])))
         if end >= total:
             break
         start += step
@@ -158,18 +213,23 @@ def _merge_short_chunks(
     for chunk in chunks:
         if merged and len(chunk.text.split()) < MIN_CHUNK_WORDS:
             previous = merged[-1]
+            before = _split_keeping_breaks(previous.text)
+            tail = _split_keeping_breaks(chunk.text)
             new_words = _new_words(
-                previous.text.split(), chunk.text.split(), overlap_words
+                [word for _, word in before], [word for _, word in tail], overlap_words
             )
             if not new_words:
                 continue
-            combined = [*previous.text.split(), *new_words]
+            kept = tail[len(tail) - len(new_words) :]
+            # The tail's first word carried no separator when it opened its own
+            # chunk; joined straight on it would read "w019w020".
+            combined = [*before, (kept[0][0] or " ", kept[0][1]), *kept[1:]]
             if len(combined) <= size_words:
-                previous.text = " ".join(combined)
+                previous.text = _join(combined)
                 continue
             # Merging would exceed the window: keep the merged text as extra
             # windows of the same size rather than one oversized chunk.
-            pieces = chunk_text(" ".join(combined), size_words=size_words, overlap_words=0)
+            pieces = chunk_text(_join(combined), size_words=size_words, overlap_words=0)
             previous.text = pieces[0]
             for piece in pieces[1:]:
                 merged.append(

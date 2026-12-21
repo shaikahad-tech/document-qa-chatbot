@@ -67,7 +67,6 @@ def _settings(tmp_path: Path, **overrides: object) -> Settings:
         "rerank_enabled": True,
         "db_path": tmp_path / "db" / "docqa.sqlite3",
         "upload_dir": tmp_path / "uploads",
-        "samples_dir": tmp_path / "samples",
     }
     base.update(overrides)
     cfg = Settings(**base)  # type: ignore[arg-type]
@@ -151,11 +150,11 @@ class _SpyGenerator:
     def __init__(self) -> None:
         self.calls = 0
 
-    def generate(self, question: str, contexts: list[RetrievedChunk]) -> GeneratedAnswer:
+    def generate(self, question: str, contexts: list[RetrievedChunk], **_options) -> GeneratedAnswer:
         self.calls += 1
         return GeneratedAnswer(text="The tank holds 400 litres [1].", model="spy-model")
 
-    def stream(self, question: str, contexts: list[RetrievedChunk]):
+    def stream(self, question: str, contexts: list[RetrievedChunk], **_options):
         self.calls += 1
         yield "The tank holds 400 litres [1]."
 
@@ -270,14 +269,15 @@ def test_top_k_is_clamped_to_the_lower_bound(tmp_path: Path) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# 5 + 6. the pipeline's pre-generation floor check (M24)
+# 5 + 6. the pipeline's floor check (M24)
 # --------------------------------------------------------------------------- #
-def test_the_pipeline_never_generates_below_the_floor(tmp_path: Path) -> None:
-    """A context below ``min_score`` is refused *before* the model is called.
+def test_the_pipeline_reads_below_the_floor_but_still_refuses(tmp_path: Path) -> None:
+    """A below-floor passage reaches the model; the guardrail still refuses.
 
-    ``guardrails.enforce`` re-checks the same floor, so a broken pre-check still
-    produces a refusal -- but only after paying for a generation, and with the
-    guardrail's note instead of the pipeline's.
+    The pre-generation check was removed deliberately: refusing before any model
+    had read the only passage in scope is what made a one-chunk menu unanswerable.
+    ``guardrails.enforce`` applies the floor once, after generation, so the
+    verdict is unchanged -- ``refused`` and ``grounded`` still mean what they say.
     """
     spy = _SpyGenerator()
     pipeline, _store = _pipeline(
@@ -286,19 +286,16 @@ def test_the_pipeline_never_generates_below_the_floor(tmp_path: Path) -> None:
 
     result = pipeline.answer("how much water does the tank hold?", persist=False)
 
-    assert spy.calls == 0, "the generator must not run for an ungrounded question"
+    assert spy.calls == 1, "the model must get to read the passage"
     assert result.answer == REFUSAL
     assert result.refused is True
     assert result.grounded is False
-    assert result.notes[0] == "no supporting context above min_score; refused"
-    assert "generation_ms=0" in result.notes
+    assert any("min_score" in note for note in result.notes)
     assert result.retrieval_debug["scores"] == [0.1]
 
 
-def test_streaming_refuses_below_the_floor_without_a_generated_token(
-    tmp_path: Path,
-) -> None:
-    """``citations`` then ``done``; the only token is the refusal itself."""
+def test_streaming_refuses_below_the_floor_in_its_done_frame(tmp_path: Path) -> None:
+    """Tokens are provisional; ``done`` carries the authoritative refusal."""
     spy = _SpyGenerator()
     pipeline, _store = _pipeline(
         tmp_path, _FixedRetriever([_context(0.1)]), spy, min_score=0.9
@@ -309,9 +306,7 @@ def test_streaming_refuses_below_the_floor_without_a_generated_token(
     assert events[0]["type"] == "citations"
     assert [citation["index"] for citation in events[0]["citations"]] == [1]
     assert events[-1]["type"] == "done"
-    tokens = [event for event in events if event["type"] == "token"]
-    assert [token["text"] for token in tokens] == [REFUSAL]
-    assert spy.calls == 0
+    assert spy.calls == 1
     done = events[-1]
     assert done["refused"] is True
     assert done["answer"] == REFUSAL

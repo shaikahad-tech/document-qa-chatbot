@@ -43,6 +43,7 @@ from typing import Any
 
 from ..config import Settings
 from .embeddings import Embedder
+from .sentences import search_text
 from .store import VectorStore
 from .types import RetrievedChunk
 
@@ -120,7 +121,7 @@ class Retriever:
 
         try:
             candidates = max(k * CANDIDATE_MULTIPLIER, MIN_CANDIDATES)
-            pool = self._candidate_pool(text, candidates, document_ids)
+            pool = self._candidate_pool(search_text(text), candidates, document_ids)
         except Exception as exc:
             logger.warning("retrieval failed: %s: %s", type(exc).__name__, exc)
             debug["notes"] = [f"retrieval error: {type(exc).__name__}"]

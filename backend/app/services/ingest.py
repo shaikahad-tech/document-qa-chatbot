@@ -21,6 +21,7 @@ from typing import Any
 
 from ..rag.chunker import chunk_pages
 from ..rag.loaders import SUPPORTED_EXTENSIONS, UnsupportedDocument, load_document
+from ..rag.store import VectorSpaceMismatch
 from ..rag.types import Page
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,9 @@ _MIME_BY_SUFFIX = {
     ".html": "text/html",
     ".htm": "text/html",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".csv": "text/csv",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
 
 #: MIME types a client may legitimately send for a given suffix. A client value
@@ -47,6 +51,9 @@ _MIME_ALIASES = {
     ".html": {"text/html", "application/xhtml+xml"},
     ".htm": {"text/html", "application/xhtml+xml"},
     ".docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+    ".csv": {"text/csv"},
+    ".xlsx": {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+    ".pptx": {"application/vnd.openxmlformats-officedocument.presentationml.presentation"},
 }
 
 #: Uploads younger than this are assumed to belong to an ingest still in flight.
@@ -157,8 +164,11 @@ def derive_title(filename: str, pages: list[Page]) -> str:
     A heading wins because the loaders attach the document's H1 (or, failing
     that, its first section heading) to the first page. Otherwise the first
     line that is not front matter wins: books and reports start with "cover",
-    "contents" or a page number, and the title is the next line down.
+    "contents" or a page number, and the title is the next line down. A table
+    has neither ("Sheet1" and a row of values), so its file name is the title.
     """
+    if Path(filename).suffix.lower() in {".csv", ".xlsx"}:
+        pages = []
     for page in pages:
         if page.heading and page.heading.strip():
             return _clip_label(page.heading.strip())
@@ -173,27 +183,13 @@ def derive_title(filename: str, pages: list[Page]) -> str:
     return _clip_label(pretty.title() or stem or filename)
 
 
-def describe(pages: list[Page]) -> str:
-    """One-line summary used by ``GET /api/samples``."""
-    for page in pages:
-        text = " ".join(page.text.split())
-        if text:
-            if len(text) > _MAX_DESCRIPTION:
-                return text[: _MAX_DESCRIPTION - 3].rstrip() + "..."
-            return text
-    return ""
-
-
 class Ingestor:
-    """Turns files, raw bytes and bundled samples into indexed documents."""
+    """Turns files and raw bytes into indexed documents."""
 
     def __init__(self, store: Any, embedder: Any, settings: Any) -> None:
         self.store = store
         self.embedder = embedder
         self.settings = settings
-        #: Sample previews are derived once per (path, mtime); parsing the
-        #: bundled book on every GET /api/samples would be wasteful.
-        self._sample_cache: dict[tuple[str, int], tuple[str, str]] = {}
         #: The store owns deletion of upload blobs, so it has to know which
         #: directory they are allowed to live in.
         self.store.upload_dir = Path(settings.upload_dir)
@@ -213,7 +209,7 @@ class Ingestor:
             raise IngestionError("The file could not be found on the server.")
         name = Path(filename or path.name).name
         self._check_extension(name)
-        # The sample and CLI paths go through here, so the upload cap has to be
+        # The CLI path goes through here too, so the upload cap has to be
         # applied here too: ``ingest_bytes`` alone left them unbounded. Checked
         # before the read, so an oversized file is never pulled into memory.
         try:
@@ -237,6 +233,7 @@ class Ingestor:
         filename: str,
         mime: str | None = None,
         source: str = "upload",
+        title: str | None = None,
     ) -> dict[str, Any]:
         """Persist raw upload bytes under ``settings.upload_dir`` and ingest them."""
         name = Path(filename or "").name
@@ -269,7 +266,7 @@ class Ingestor:
         try:
             document, created = self._ingest(
                 data=data, path=target, filename=name, mime=document_mime,
-                source=source, title=None, stored_path=target,
+                source=source, title=title, stored_path=target,
             )
         except BaseException:
             # Parse, chunk, embed or insert failed: the bytes on disk are an
@@ -281,57 +278,6 @@ class Ingestor:
             # winner's row (and its file) are the ones that survive.
             self._discard(target)
         return document
-
-    def list_samples(self) -> list[dict[str, Any]]:
-        """Bundled samples as ``{name, title, description, ingested}``."""
-        directory = Path(self.settings.samples_dir)
-        if not directory.is_dir():
-            return []
-        allowed = supported_extensions()
-        ingested = self._ingested_names()
-        samples: list[dict[str, Any]] = []
-        for entry in sorted(directory.iterdir()):
-            if not entry.is_file() or entry.suffix.lower() not in allowed:
-                continue
-            title, description = self._preview(entry)
-            samples.append(
-                {
-                    "name": entry.stem,
-                    "title": title,
-                    "description": description,
-                    "ingested": entry.name in ingested,
-                }
-            )
-        return samples
-
-    def ingest_sample(self, name: str) -> dict[str, Any]:
-        """Ingest a bundled sample by stem (e.g. ``"relativity"``)."""
-        requested = (name or "").strip()
-        if not requested or requested.startswith(".") or "/" in requested or "\\" in requested:
-            raise IngestionError("A valid sample name is required.")
-
-        directory = Path(self.settings.samples_dir)
-        allowed = supported_extensions()
-        match = next(
-            (
-                entry
-                for entry in sorted(directory.iterdir())
-                if entry.is_file()
-                and entry.suffix.lower() in allowed
-                and requested in (entry.stem, entry.name)
-            ),
-            None,
-        ) if directory.is_dir() else None
-        if match is None:
-            raise IngestionError(f"Unknown sample '{requested}'.")
-
-        return self.ingest_file(
-            match,
-            filename=match.name,
-            mime=_guess_mime(match.name, None),
-            source="sample",
-            title=self._preview(match)[0],
-        )
 
     def sweep_orphaned_uploads(
         self,
@@ -363,7 +309,7 @@ class Ingestor:
         removed = 0
         for entry in sorted(directory.iterdir()):
             try:
-                if entry.is_symlink() or not entry.is_file():
+                if entry.name.startswith(".") or entry.is_symlink() or not entry.is_file():
                     continue
                 if entry.resolve() in referenced:
                     continue
@@ -385,6 +331,10 @@ class Ingestor:
         Read-only: the store owns the schema and its connection, and a startup
         sweep must never be able to write to the database.
         """
+        if getattr(self.store, "is_postgres", False):
+            # Nothing to sweep: a managed database host keeps no uploads of its
+            # own on this disk, and the sweep must never touch another process's.
+            return set()
         db_path = Path(self.settings.db_path)
         if not db_path.is_file():
             return None
@@ -480,8 +430,16 @@ class Ingestor:
             "stored_path": str(stored_path) if stored_path is not None else None,
         }
         try:
-            document_id = self.store.add_document(meta, chunks, vectors)
-        except sqlite3.IntegrityError:
+            document_id = self.store.add_document(
+                meta, chunks, vectors, space=getattr(self.embedder, "space", None)
+            )
+        except VectorSpaceMismatch as exc:
+            logger.error("could not index %s: %s", filename, exc)
+            raise IngestionError(
+                "The document could not be indexed: the search index was built with a different "
+                "embedding model. Restart the app to rebuild it."
+            ) from exc
+        except self.store.integrity_error:
             # Another thread inserted the same sha256 between our lookup and our
             # insert: the partial unique index caught it, so this upload is a
             # duplicate and the winner's row is the answer.
@@ -565,28 +523,3 @@ class Ingestor:
                 f"The file is too large ({size} bytes). "
                 f"The limit is {self.settings.max_upload_mb} MB."
             )
-
-    def _ingested_names(self) -> set[str]:
-        return {
-            str(document.get("filename"))
-            for document in self.store.list_documents()
-            if document.get("source") == "sample" and document.get("filename")
-        }
-
-    def _preview(self, path: Path) -> tuple[str, str]:
-        """Cached ``(title, description)`` for a bundled sample."""
-        try:
-            key = (str(path), path.stat().st_mtime_ns)
-        except OSError:
-            key = (str(path), 0)
-        cached = self._sample_cache.get(key)
-        if cached is not None:
-            return cached
-        try:
-            pages = load_document(path, _guess_mime(path.name, None))
-        except (UnsupportedDocument, OSError, ValueError):
-            logger.warning("could not preview sample %s", path, exc_info=True)
-            pages = []
-        preview = (derive_title(path.name, pages), describe(pages))
-        self._sample_cache[key] = preview
-        return preview

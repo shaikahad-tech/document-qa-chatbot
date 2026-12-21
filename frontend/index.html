@@ -1,204 +1,330 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="light" data-view="home">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-<meta name="color-scheme" content="dark light" />
-<title>DocuChat — grounded document Q&amp;A</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%237c93ff'/%3E%3Cpath d='M9 11h14M9 16h14M9 21h9' stroke='%230b0f1c' stroke-width='2.4' stroke-linecap='round'/%3E%3C/svg%3E" />
-<link rel="stylesheet" href="/static/styles.css?v=1" />
+<meta name="color-scheme" content="light dark" />
+<meta name="description" content="Ask questions about your own documents and see the passage behind every answer." />
+<title>DocuChat</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='10' fill='%2301472e'/%3E%3Cpath d='M8 24C7 13 14 7 25 7c0 11-6 18-17 17Zm0 0 10-10' fill='none' stroke='%23ccd5ae' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Anton&amp;family=Inter:wght@400;700&amp;display=swap" />
+<link rel="stylesheet" href="/static/styles.css?v=9" />
+<script>try{var p=localStorage.getItem("docuchat.palette");if(p==="dark"||(!p&&matchMedia("(prefers-color-scheme: dark)").matches))document.documentElement.dataset.theme="dark"}catch{}</script>
 </head>
 <body>
 
-<!-- ── SVG icon sprite (inline, no network) ───────────────────────────── -->
-<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
-  <symbol id="i-logo" viewBox="0 0 24 24">
-    <path d="M4 6.5h11M4 12h11M4 17.5h7" stroke-linecap="round"/>
-    <path d="M17.5 9.5a3.2 3.2 0 0 0 0 6.4" stroke-linecap="round"/>
-    <circle cx="18.4" cy="12.7" r="1.3" fill="currentColor" stroke="none"/>
-  </symbol>
-  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16" stroke-linecap="round"/></symbol>
-  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" stroke-linecap="round"/></symbol>
-  <symbol id="i-sun" viewBox="0 0 24 24">
-    <circle cx="12" cy="12" r="4.2"/>
-    <path d="M12 2.6v2.2M12 19.2v2.2M2.6 12h2.2M19.2 12h2.2M5.4 5.4l1.6 1.6M17 17l1.6 1.6M18.6 5.4L17 7M7 17l-1.6 1.6" stroke-linecap="round"/>
-  </symbol>
-  <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20 14.4A8.2 8.2 0 0 1 9.6 4 8.4 8.4 0 1 0 20 14.4Z" stroke-linejoin="round"/></symbol>
-  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" stroke-linecap="round"/></symbol>
-  <symbol id="i-trash" viewBox="0 0 24 24">
-    <path d="M4 7h16M9.5 7V5.2h5V7M6.5 7l.8 12.1a1.6 1.6 0 0 0 1.6 1.5h6.2a1.6 1.6 0 0 0 1.6-1.5L17.5 7" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M10.5 11v5.5M13.5 11v5.5" stroke-linecap="round"/>
-  </symbol>
-  <symbol id="i-upload" viewBox="0 0 24 24">
-    <path d="M12 16.5V4.8M7.6 9.2 12 4.8l4.4 4.4" stroke-linecap="round" stroke-linejoin="round"/>
-    <path d="M4.5 15.5v2.4a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-2.4" stroke-linecap="round"/>
-  </symbol>
-  <symbol id="i-send" viewBox="0 0 24 24"><path d="M4.4 12 20 4.6 15.4 20l-3.1-6.4L4.4 12Z" stroke-linejoin="round"/></symbol>
-  <symbol id="i-copy" viewBox="0 0 24 24">
-    <rect x="9" y="9" width="10.5" height="10.5" rx="2.2"/>
-    <path d="M15.4 6.2V5.9a2.2 2.2 0 0 0-2.2-2.2H6.4a2.2 2.2 0 0 0-2.2 2.2v6.8a2.2 2.2 0 0 0 2.2 2.2h.3" stroke-linecap="round"/>
-  </symbol>
-  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.8 9.6 17.4 19 7.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-  <symbol id="i-thumb-up" viewBox="0 0 24 24">
-    <path d="M7.5 10.6 11.9 3.6a1.9 1.9 0 0 1 2.7 1.7v3.6h3.7a2 2 0 0 1 2 2.4l-1.2 6.4a2 2 0 0 1-2 1.6H7.5" stroke-linejoin="round"/>
-    <rect x="3.4" y="10.6" width="4.1" height="9.7" rx="1.4"/>
-  </symbol>
-  <symbol id="i-thumb-down" viewBox="0 0 24 24">
-    <path d="M7.5 13.4 11.9 20.4a1.9 1.9 0 0 0 2.7-1.7v-3.6h3.7a2 2 0 0 0 2-2.4l-1.2-6.4a2 2 0 0 0-2-1.6H7.5" stroke-linejoin="round"/>
-    <rect x="3.4" y="3.7" width="4.1" height="9.7" rx="1.4"/>
-  </symbol>
-  <symbol id="i-file" viewBox="0 0 24 24">
-    <path d="M13.6 3.6H7.4a2 2 0 0 0-2 2v12.8a2 2 0 0 0 2 2h9.2a2 2 0 0 0 2-2V8.6l-5-5Z" stroke-linejoin="round"/>
-    <path d="M13.4 3.8v4.9h4.9" stroke-linejoin="round"/>
-  </symbol>
-  <symbol id="i-sparkles" viewBox="0 0 24 24">
-    <path d="M12 3.4l1.9 4.9 4.9 1.9-4.9 1.9L12 17l-1.9-4.9L5.2 10.2l4.9-1.9L12 3.4Z" stroke-linejoin="round"/>
-    <path d="M18.6 16.2l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8.8-2Z" stroke-linejoin="round"/>
-  </symbol>
-  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6.5 14.5 12 9 17.5" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-  <symbol id="i-alert" viewBox="0 0 24 24">
-    <path d="M12 4.4 21 20H3L12 4.4Z" stroke-linejoin="round"/>
-    <path d="M12 10v4.2" stroke-linecap="round"/><circle cx="12" cy="17.1" r="1" fill="currentColor" stroke="none"/>
-  </symbol>
-  <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 4.8v14.4M6.4 13.6 12 19.2l5.6-5.6" stroke-linecap="round" stroke-linejoin="round"/></symbol>
-  <symbol id="i-db" viewBox="0 0 24 24">
-    <ellipse cx="12" cy="6.2" rx="7.4" ry="2.8"/>
-    <path d="M4.6 6.2v11.6c0 1.6 3.3 2.8 7.4 2.8s7.4-1.2 7.4-2.8V6.2" stroke-linecap="round"/>
-    <path d="M4.6 12c0 1.6 3.3 2.8 7.4 2.8s7.4-1.2 7.4-2.8" stroke-linecap="round"/>
-  </symbol>
-  <symbol id="i-robot" viewBox="0 0 24 24">
-    <rect x="3.6" y="7.6" width="16.8" height="11.4" rx="3.2"/>
-    <path d="M12 4v3.6" stroke-linecap="round"/>
-    <circle cx="8.8" cy="13.2" r="1.25" fill="currentColor" stroke="none"/>
-    <circle cx="15.2" cy="13.2" r="1.25" fill="currentColor" stroke="none"/>
-  </symbol>
+<!-- Icon sprite plus the gradients and shadows shared by every piece of generated art. -->
+<svg class="sprite" width="0" height="0" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="g-leaf-lit" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#a3b18a"/><stop offset="1" stop-color="#ccd5ae"/></linearGradient>
+    <linearGradient id="g-leaf-shade" x1="0" y1="1" x2="1" y2="0"><stop offset="0" stop-color="#01472e"/><stop offset="1" stop-color="#a3b18a"/></linearGradient>
+    <linearGradient id="g-paper" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#fefae0"/><stop offset="1" stop-color="#e9edc9"/></linearGradient>
+    <linearGradient id="g-paper-under" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e9edc9"/><stop offset="1" stop-color="#ccd5ae"/></linearGradient>
+    <linearGradient id="g-ground" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#01472e" stop-opacity="0"/><stop offset="1" stop-color="#01472e" stop-opacity=".38"/></linearGradient>
+    <radialGradient id="g-light" cx=".3" cy=".18" r=".95"><stop offset="0" stop-color="#fefae0" stop-opacity=".5"/><stop offset=".6" stop-color="#fefae0" stop-opacity="0"/></radialGradient>
+    <radialGradient id="g-volume" cx=".34" cy=".22" r=".85"><stop offset="0" stop-color="#fefae0" stop-opacity=".62"/><stop offset=".45" stop-color="#fefae0" stop-opacity="0"/><stop offset=".6" stop-color="#01472e" stop-opacity="0"/><stop offset="1" stop-color="#01472e" stop-opacity=".62"/></radialGradient>
+    <filter id="f-shadow" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="12"/></filter>
+    <filter id="f-soft" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="5"/></filter>
+  </defs>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 8h16M4 16h10"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-theme" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.2"/><path d="M12 3.8a8.2 8.2 0 0 1 0 16.4Z" fill="currentColor"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9.5 7V4.8h5V7M6.5 7l.8 12.1a1.6 1.6 0 0 0 1.6 1.5h6.2a1.6 1.6 0 0 0 1.6-1.5L17.5 7"/></symbol>
+  <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19.2V4.8M5.6 11.2 12 4.8l6.4 6.4"/></symbol>
+  <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 4.8v14.4M5.6 12.8l6.4 6.4 6.4-6.4"/></symbol>
+  <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M4.8 12h14.4M12.8 5.6l6.4 6.4-6.4 6.4"/></symbol>
+  <symbol id="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2.4" fill="currentColor"/></symbol>
+  <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="3"/><path d="M15 5.6A2.4 2.4 0 0 0 12.6 4H6.4A2.4 2.4 0 0 0 4 6.4v6.2A2.4 2.4 0 0 0 5.6 15"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.8 9.6 17.4 19 7.6"/></symbol>
+  <symbol id="i-thumb-up" viewBox="0 0 24 24"><path d="M7.5 10.6 11.9 3.6a1.9 1.9 0 0 1 2.7 1.7v3.6h3.7a2 2 0 0 1 2 2.4l-1.2 7.4a2 2 0 0 1-2 1.6H4.4v-9.7Z"/></symbol>
+  <symbol id="i-thumb-down" viewBox="0 0 24 24"><path d="M7.5 13.4 11.9 20.4a1.9 1.9 0 0 0 2.7-1.7v-3.6h3.7a2 2 0 0 0 2-2.4l-1.2-7.4a2 2 0 0 0-2-1.6H4.4v9.7Z"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M12 6.6C10 5 7.4 4.4 4 4.6v13.2c3.4-.2 6 .4 8 2 2-1.6 4.6-2.2 8-2V4.6c-3.4-.2-6 .4-8 2Zm0 0v13.2"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M9 6.5 14.5 12 9 17.5"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.4"/><path d="M12 7.8v5M12 16.1v.1"/></symbol>
+  <symbol id="i-edit" viewBox="0 0 24 24"><path d="M5 19l.9-4L15.7 5.2a1.9 1.9 0 0 1 2.7 0l.4.4a1.9 1.9 0 0 1 0 2.7L9 18.1 5 19Z"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="M19.5 12a7.5 7.5 0 1 1-2.3-5.4L19.5 9M19.5 4.5V9H15"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 4.5v11M7.2 10.9 12 15.7l4.8-4.8M5 19.5h14"/></symbol>
 </svg>
 
-<div class="app" id="app">
+<a class="skip" href="#" id="skip">Skip to content</a>
 
-  <!-- ── Sidebar ─────────────────────────────────────────────────────── -->
-  <aside class="sidebar" id="sidebar" aria-label="Documents and settings">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><use href="#i-logo"></use></svg></span>
-      <span class="brand-text">
-        <strong>DocuChat</strong>
-        <span>Grounded document Q&amp;A</span>
-      </span>
-      <button class="icon-btn sidebar-close" id="sidebar-close" type="button" aria-label="Close sidebar">
-        <svg class="icon" viewBox="0 0 24 24"><use href="#i-close"></use></svg>
-      </button>
-    </div>
-
-    <div class="health" id="health" data-state="loading" role="status">
-      <span class="health-dot" aria-hidden="true"></span>
-      <span class="health-text">
-        <span class="health-model" id="health-model">Connecting…</span>
-        <span class="health-meta" id="health-meta">Checking models</span>
-      </span>
-    </div>
-
-    <button class="btn btn-primary btn-block" id="new-chat" type="button">
-      <svg class="icon" viewBox="0 0 24 24"><use href="#i-plus"></use></svg>
-      <span>New chat</span>
+<header class="nav" id="nav">
+  <a class="logo" href="#/" aria-label="DocuChat home">-DOCUCHAT</a>
+  <nav class="nav-pill" aria-label="Main">
+    <a href="#/library" data-nav="home">Library</a>
+    <a href="#/ask" data-nav="ask" data-ask-link>Ask</a>
+    <button type="button" class="nav-upload" data-action="add">Add</button>
+    <button type="button" class="nav-settings" data-action="settings">Settings</button>
+  </nav>
+  <div class="nav-right">
+    <button class="round-btn nav-theme" type="button" data-action="theme"><svg class="icon" aria-hidden="true"><use href="#i-theme"></use></svg></button>
+    <button class="scope-btn" id="scope-btn" type="button" aria-expanded="false" aria-controls="scope-panel">
+      <span class="scope-btn-label">Selected</span><span class="count" id="scope-count">0</span>
     </button>
+  </div>
+</header>
 
-    <section class="section section-chats" aria-labelledby="chats-heading">
-      <div class="section-head">
-        <h2 id="chats-heading">Recent chats</h2>
-        <span class="pill" id="chat-count">0</span>
+<!-- The "cart": which documents a question is limited to. -->
+<section class="scope-panel" id="scope-panel" role="dialog" aria-labelledby="scope-title" hidden>
+  <div class="scope-head">
+    <h2 class="label" id="scope-title">Selected documents</h2>
+    <button class="round-btn" type="button" id="scope-close" aria-label="Close selected documents"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+  </div>
+  <p class="scope-note" id="scope-note"></p>
+  <ul class="scope-list" id="scope-list"></ul>
+  <div class="scope-actions">
+    <button class="btn btn-solid" type="button" id="scope-ask">Ask these</button>
+    <button class="btn btn-line" type="button" id="scope-clear">Clear</button>
+  </div>
+</section>
+
+<!-- ── Home ─────────────────────────────────────────────────────────── -->
+<main class="home" id="view-home">
+  <section class="hero" aria-labelledby="wordmark">
+    <h1 class="wordmark" id="wordmark" aria-label="DocuChat"></h1>
+    <div class="drift drift-a" data-drift="1"><div class="float-img" id="hero-leaf"></div></div>
+    <div class="drift drift-b" data-drift="-1"><div class="float-img" id="hero-paper"></div></div>
+    <div class="drift drift-c" data-drift="1.6"><div class="float-img" id="hero-seeds"></div></div>
+    <div class="hero-foot">
+      <div class="hero-copy">
+        <p>Ask your own documents a question. Every answer about them points to the passage it came from.</p>
+        <form class="hero-ask" id="hero-ask" autocomplete="off">
+          <label class="sr-only" for="hero-input">Ask your documents</label>
+          <input id="hero-input" type="text" maxlength="4000" placeholder="Ask anything" enterkeyhint="send" required />
+          <button class="send-btn" type="submit" aria-label="Ask this question"><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg></button>
+        </form>
       </div>
-      <ul class="chat-list" id="chat-list"></ul>
-    </section>
+      <dl class="hero-facts">
+        <div><dt>In the library</dt><dd id="hero-count">Opening</dd></div>
+        <div><dt>Reads</dt><dd id="hero-reads">Files, pasted text, web pages</dd></div>
+      </dl>
+    </div>
+  </section>
 
-    <section class="section" aria-labelledby="docs-heading">
-      <div class="section-head">
-        <h2 id="docs-heading">Documents</h2>
-        <span class="pill" id="doc-count">0</span>
-      </div>
-
-      <ul class="doc-list" id="doc-list"></ul>
-
-      <div class="dropzone" id="dropzone" role="button" tabindex="0"
-           aria-label="Upload a document — click to browse, or drag and drop a file here">
-        <input type="file" id="file-input" class="sr-only" multiple
-               accept=".pdf,.txt,.md,.markdown,.html,.htm,.docx" />
-        <svg class="icon dropzone-icon" viewBox="0 0 24 24"><use href="#i-upload"></use></svg>
-        <span class="dropzone-title">Drop a file or <span class="link">browse</span></span>
-        <span class="dropzone-hint">PDF, DOCX, TXT, MD, HTML</span>
-        <div class="upload-progress" id="upload-progress" hidden>
-          <div class="upload-bar"><span id="upload-bar-fill"></span></div>
-          <span class="upload-label" id="upload-label">Uploading…</span>
-        </div>
-      </div>
-
-      <button class="btn btn-ghost btn-block" id="sample-btn" type="button">
-        <svg class="icon" viewBox="0 0 24 24"><use href="#i-sparkles"></use></svg>
-        <span id="sample-btn-label">Load sample document</span>
+  <section class="library" id="library" aria-labelledby="library-title">
+    <div class="library-head">
+      <h2 class="mega" id="library-title" data-reveal>Library</h2>
+      <button class="cta" type="button" data-action="add" data-reveal>
+        <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg><span>Add</span>
       </button>
+    </div>
+    <div class="library-tools" id="library-tools" hidden>
+      <label class="label" for="library-search">Search your documents</label>
+      <input class="line-input" type="search" id="library-search" autocomplete="off" maxlength="200" placeholder="Titles and text" />
+      <p class="search-status" id="library-status" role="status"></p>
+    </div>
+    <div class="shelf">
+      <ul class="grid" id="library-grid" aria-label="Documents"></ul>
+      <ul class="result-list" id="library-found" aria-label="Matching passages" hidden></ul>
+    </div>
+  </section>
+
+  <footer class="footer">
+    <div class="footer-grid">
+      <form class="footer-ask" id="footer-ask" autocomplete="off" data-reveal>
+        <label for="footer-input">Ask your library</label>
+        <div class="footer-field">
+          <input class="line-input" id="footer-input" type="text" maxlength="4000" placeholder="Type a question" required />
+          <button class="round-btn round-btn-lg" type="submit" aria-label="Ask this question"><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg></button>
+        </div>
+      </form>
+      <nav class="footer-links" aria-label="Footer">
+        <ul>
+          <li><a href="#/library">Library</a></li>
+          <li><a href="#/ask" data-ask-link>Ask</a></li>
+          <li><button type="button" data-action="add">Add a document</button></li>
+        </ul>
+        <ul>
+          <li><button type="button" data-action="settings">Settings</button></li>
+          <li><button type="button" data-action="keys">Keyboard shortcuts</button></li>
+          <li><a href="/docs">API docs</a></li>
+          <li><a href="https://github.com/shaikahad-tech/document-qa-chatbot" target="_blank" rel="noopener">GitHub</a></li>
+          <li><button type="button" data-action="theme">Dark theme</button></li>
+        </ul>
+      </nav>
+    </div>
+    <div class="legal"><span>© Ahad Shaik</span><span>MIT License</span><span id="version"></span></div>
+  </footer>
+</main>
+
+<!-- ── Workspace ────────────────────────────────────────────────────── -->
+<div class="app" id="view-ask" hidden>
+  <aside class="sidebar" id="sidebar" aria-label="Chats and documents">
+    <div class="sidebar-top">
+      <button class="btn btn-solid" id="new-chat" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg><span>New chat</span></button>
+      <button class="round-btn sidebar-close" id="sidebar-close" type="button" aria-label="Close sidebar"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <section class="side-section" aria-labelledby="chats-heading">
+      <h2 class="label" id="chats-heading">Chats</h2>
+      <input class="side-filter" id="chat-filter" type="search" autocomplete="off" aria-label="Filter chats by name" placeholder="Filter chats" hidden />
+      <ul class="side-list" id="chat-list"></ul>
     </section>
-
-    <footer class="sidebar-foot">
-      <span>v1.0.0 · 2026-12-21</span>
-      <span class="dot-sep" aria-hidden="true">·</span>
-      <span>offline-capable</span>
-    </footer>
+    <section class="side-section" aria-labelledby="docs-heading">
+      <div class="side-head">
+        <h2 class="label" id="docs-heading">Documents</h2>
+        <button class="text-btn" type="button" data-action="add">Add</button>
+      </div>
+      <p class="side-note" id="docs-note"></p>
+      <ul class="side-list" id="doc-list"></ul>
+    </section>
+    <div class="sidebar-foot">
+      <p class="health" id="health" data-state="loading" role="status"><span class="health-dot" aria-hidden="true"></span><span id="health-text">Connecting</span></p>
+      <button class="round-btn" type="button" data-action="theme"><svg class="icon" aria-hidden="true"><use href="#i-theme"></use></svg></button>
+    </div>
   </aside>
-
   <div class="backdrop" id="backdrop" hidden></div>
 
-  <!-- ── Main chat column ────────────────────────────────────────────── -->
-  <main class="main" id="main">
-    <header class="topbar">
-      <button class="icon-btn menu-btn" id="menu-btn" type="button"
-              aria-label="Open sidebar" aria-expanded="false" aria-controls="sidebar">
-        <svg class="icon" viewBox="0 0 24 24"><use href="#i-menu"></use></svg>
-      </button>
-      <div class="topbar-title">
-        <span class="topbar-name" id="chat-title">New chat</span>
-        <span class="topbar-sub" id="chat-sub">Ask anything about your documents</span>
-      </div>
-      <div class="topbar-actions">
-        <button class="icon-btn" id="theme-btn" type="button" aria-label="Switch to light mode" aria-pressed="false">
-          <svg class="icon icon-sun" viewBox="0 0 24 24"><use href="#i-sun"></use></svg>
-          <svg class="icon icon-moon" viewBox="0 0 24 24"><use href="#i-moon"></use></svg>
-        </button>
-      </div>
+  <main class="sheet" id="main">
+    <header class="sheet-head">
+      <button class="round-btn menu-btn" id="menu-btn" type="button" aria-label="Open chats and documents" aria-expanded="false" aria-controls="sidebar"><svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg></button>
+      <h1 class="chat-title" id="chat-title">New chat</h1>
+      <button class="btn btn-line btn-small" id="export-btn" type="button" aria-label="Export this chat as Markdown" hidden><svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg><span>Export</span></button>
     </header>
-
-    <div class="banner" id="degraded-banner" hidden>
-      <svg class="icon" viewBox="0 0 24 24"><use href="#i-alert"></use></svg>
-      <p id="degraded-text">Offline fallback active.</p>
-      <button class="banner-dismiss" id="banner-dismiss" type="button" aria-label="Dismiss notice">
-        <svg class="icon" viewBox="0 0 24 24"><use href="#i-close"></use></svg>
-      </button>
-    </div>
-
-    <div class="messages" id="messages" role="log" aria-live="polite" aria-relevant="additions text"></div>
-
-    <button class="jump-btn" id="jump-btn" type="button" hidden>
-      <svg class="icon" viewBox="0 0 24 24"><use href="#i-arrow-down"></use></svg>
-      <span>Jump to latest</span>
-    </button>
-
+    <div class="messages" id="messages" role="log" aria-label="Conversation" aria-live="polite" aria-relevant="additions text"><div class="thread" id="thread"></div></div>
     <form class="composer" id="composer" autocomplete="off">
-      <div class="composer-inner">
-        <label class="sr-only" for="input">Your question</label>
-        <textarea id="input" rows="1" maxlength="4000" spellcheck="true"
-                  placeholder="Ask a question about your documents…"></textarea>
-        <button class="send-btn" id="send-btn" type="submit" aria-label="Send question" disabled>
-          <svg class="icon" viewBox="0 0 24 24"><use href="#i-send"></use></svg>
-        </button>
+      <button class="btn btn-solid btn-small jump-btn" id="jump-btn" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-arrow-down"></use></svg><span>Latest</span></button>
+      <div class="composer-box">
+        <div class="chips" id="scope-chips" aria-label="Documents this question is limited to"></div>
+        <div class="composer-row">
+          <label class="sr-only" for="input">Your question</label>
+          <textarea id="input" rows="1" maxlength="4000" spellcheck="true" placeholder="Ask a question"></textarea>
+          <button class="send-btn" id="send-btn" type="submit" aria-label="Send question" disabled><svg class="icon" aria-hidden="true"><use href="#i-arrow-up" id="send-icon"></use></svg></button>
+        </div>
       </div>
-      <div class="composer-hint">
-        <span id="composer-status">Enter to send · Shift+Enter for newline</span>
-        <span id="char-count" class="char-count"></span>
-      </div>
+      <p class="composer-hint"><span id="composer-status">Enter to send, Shift + Enter for a new line</span><span id="char-count"></span></p>
     </form>
   </main>
 </div>
 
-<div class="toasts" id="toasts" aria-live="assertive" aria-atomic="false"></div>
+<!-- ── Document reader ──────────────────────────────────────────────── -->
+<dialog class="reader" id="reader" aria-labelledby="reader-title">
+  <header class="reader-head">
+    <div class="reader-heading">
+      <p class="label" id="reader-meta"></p>
+      <h2 id="reader-title">Document</h2>
+      <div class="reader-tools"><button class="text-btn" type="button" id="reader-rename">Rename</button><span id="reader-download"></span></div>
+    </div>
+    <button class="round-btn" type="button" id="reader-close" aria-label="Close document"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+  </header>
+  <div class="reader-find">
+    <label class="sr-only" for="reader-find">Find in this document</label>
+    <input class="line-input" type="search" id="reader-find" autocomplete="off" maxlength="200" placeholder="Find in this document" />
+    <button class="text-btn" type="button" id="reader-found" aria-expanded="false" aria-controls="reader-results" hidden></button>
+  </div>
+  <ul class="result-list reader-results" id="reader-results" aria-label="Matching passages" hidden></ul>
+  <div class="reader-body" id="reader-body" tabindex="0" role="region" aria-label="Document text"></div>
+  <footer class="reader-foot">
+    <button class="btn btn-solid btn-small" type="button" id="reader-ask">Ask this document</button>
+    <span class="reader-pos" id="reader-pos" role="status"></span>
+  </footer>
+  <button class="btn btn-solid btn-small passage-ask" id="passage-ask" type="button" hidden>Ask about this</button>
+</dialog>
 
-<script type="module" src="/static/app.js?v=1"></script>
+<!-- ── Add a document ───────────────────────────────────────────────── -->
+<dialog class="add" id="add" aria-labelledby="add-heading">
+  <form id="add-form" autocomplete="off" novalidate>
+    <div class="add-head">
+      <h2 id="add-heading">Add a document</h2>
+      <button class="round-btn" type="button" id="add-close" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <fieldset class="ways">
+      <legend class="sr-only">How do you want to add it?</legend>
+      <label><input type="radio" name="way" value="file" checked /><span>File</span></label>
+      <label><input type="radio" name="way" value="text" /><span>Text</span></label>
+      <label><input type="radio" name="way" value="url" /><span>Link</span></label>
+    </fieldset>
+    <div data-way="file">
+      <button class="add-drop" type="button" id="add-choose">
+        <svg class="icon" aria-hidden="true"><use href="#i-arrow-up"></use></svg>
+        <span class="add-drop-title">Drop files here, or choose them</span>
+        <span id="add-reads"></span>
+      </button>
+    </div>
+    <div class="add-pane" data-way="text" hidden>
+      <label class="label" for="add-title">Title, if you want one</label>
+      <input class="add-field" id="add-title" type="text" maxlength="120" />
+      <label class="label" for="add-text">Text</label>
+      <textarea class="add-field" id="add-text" rows="8"></textarea>
+    </div>
+    <div class="add-pane" data-way="url" hidden>
+      <label class="label" for="add-url">Web address</label>
+      <input class="add-field" id="add-url" type="url" inputmode="url" placeholder="https://" />
+      <p class="add-hint">A web page, a PDF or a text file. The server fetches it once and keeps its text.</p>
+    </div>
+    <p class="add-error" id="add-error" role="alert" hidden></p>
+    <button class="btn btn-solid" type="submit" id="add-submit" hidden>Add to library</button>
+  </form>
+</dialog>
+
+<!-- ── Settings ─────────────────────────────────────────────────────── -->
+<dialog class="add settings" id="settings" aria-labelledby="settings-heading">
+  <form id="settings-form" autocomplete="off" novalidate>
+    <div class="add-head">
+      <h2 id="settings-heading">Settings</h2>
+      <button class="round-btn" type="button" id="settings-close" aria-label="Close settings"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <p class="add-error" id="settings-note" role="status" hidden></p>
+
+    <section class="set-group" aria-labelledby="key-heading">
+      <h3 class="label" id="key-heading">Gemini API key</h3>
+      <p class="add-hint">A key lets Gemini write the answers in plain prose. Without one the app still works and quotes your documents.</p>
+      <p class="set-state" id="key-state">Checking</p>
+      <div class="set-field">
+        <label class="sr-only" for="key-input">Gemini API key</label>
+        <input class="add-field" id="key-input" type="password" inputmode="text" spellcheck="false" autocomplete="off" placeholder="Paste your key here" />
+        <button class="text-btn" type="button" id="key-reveal" aria-pressed="false">Show</button>
+      </div>
+      <div class="set-actions">
+        <button class="btn btn-solid btn-small" type="submit" id="key-save">Save</button>
+        <button class="btn btn-line btn-small" type="button" id="key-remove">Remove</button>
+        <a class="text-btn" id="key-get" href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Get a key</a>
+      </div>
+      <p class="add-error" id="key-error" role="alert" hidden></p>
+    </section>
+
+    <section class="set-group" aria-labelledby="engine-heading">
+      <h3 class="label" id="engine-heading">Answer engine</h3>
+      <label class="label set-sub" for="engine-select">Which model answers</label>
+      <select class="add-field" id="engine-select" disabled></select>
+      <p class="add-hint" id="engine-order"></p>
+      <label class="switch">
+        <input type="checkbox" id="offline-switch" />
+        <span class="switch-track"><span class="switch-knob"></span></span>
+        <span class="switch-text">Offline mode: never call Gemini, always quote the documents</span>
+      </label>
+      <p class="add-error" id="engine-error" role="alert" hidden></p>
+    </section>
+  </form>
+</dialog>
+
+<!-- ── Keyboard shortcuts ───────────────────────────────────────────── -->
+<dialog class="add keys" id="keys" aria-labelledby="keys-heading">
+  <div class="keys-body">
+    <div class="add-head">
+      <h2 id="keys-heading">Shortcuts</h2>
+      <button class="round-btn" type="button" id="keys-close" aria-label="Close shortcuts"><svg class="icon" aria-hidden="true"><use href="#i-close"></use></svg></button>
+    </div>
+    <dl class="keys-list">
+      <div><dt><kbd>/</kbd></dt><dd>Go to the chat and focus the question box</dd></div>
+      <div><dt><kbd>n</kbd></dt><dd>Start a new chat</dd></div>
+      <div><dt><kbd>g</kbd> then <kbd>l</kbd></dt><dd>Go to the library</dd></div>
+      <div><dt><kbd>g</kbd> then <kbd>a</kbd></dt><dd>Go to the chat</dd></div>
+      <div><dt><kbd>Esc</kbd></dt><dd>Close what is open, or stop an answer</dd></div>
+      <div><dt><kbd>?</kbd></dt><dd>This list</dd></div>
+    </dl>
+    <p class="add-hint">Typing in a field is never interrupted.</p>
+  </div>
+</dialog>
+
+<input type="file" id="file-input" class="sr-only" multiple tabindex="-1" aria-label="Choose documents to upload" />
+<div class="drop-veil" id="drop-veil" aria-hidden="true"><span>Drop to add</span></div>
+<div class="upload-status" id="upload-status" role="status" hidden><span id="upload-label"></span><span class="upload-bar"><span id="upload-bar-fill"></span></span></div>
+<div class="toasts" id="toasts" aria-live="polite" aria-atomic="false"></div>
+<div class="noise" aria-hidden="true"></div>
+
+<script type="module" src="/static/app.js?v=9"></script>
 </body>
 </html>

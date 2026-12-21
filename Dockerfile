@@ -6,16 +6,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
+# requirements.txt installs the project itself, so the sources have to be in
+# place before pip runs; the dependency list lives in pyproject.toml.
+COPY pyproject.toml requirements.txt ./
 COPY backend ./backend
 COPY frontend ./frontend
 COPY scripts ./scripts
 # The evaluation harness needs its golden sets; without eval/ the documented
 # `python scripts/eval_rag.py --offline` fails inside the image.
 COPY eval ./eval
-COPY data/samples ./data/samples
+
+RUN pip install --no-cache-dir -r requirements.txt
 
 # uid 10001. A bind mount of the host's data/ is NOT writable by this user, so
 # docs/RUNBOOK.md §6 runs the container with --user "$(id -u):$(id -g)".

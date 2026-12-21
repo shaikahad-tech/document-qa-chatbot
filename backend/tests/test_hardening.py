@@ -208,7 +208,6 @@ def _settings(tmp_path: Path) -> Settings:
         offline_mode=True,
         db_path=tmp_path / "db" / "docqa.sqlite3",
         upload_dir=tmp_path / "uploads",
-        samples_dir=tmp_path / "samples",
         min_score=0.0,
     )
     settings.ensure_dirs()

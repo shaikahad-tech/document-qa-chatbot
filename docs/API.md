@@ -18,9 +18,18 @@ models in `backend/app/models.py`; this document describes what the handlers act
   "gemini_enabled": true,
   "documents": 1,
   "chunks": 189,
-  "db": "ok"
+  "db": "ok",
+  "extensions": [".csv", ".docx", ".htm", ".html", ".markdown", ".md", ".pdf", ".pptx", ".txt", ".xlsx"],
+  "generator_degraded": false,
+  "index_error": ""
 }
 ```
+
+`llm_model` is the model that answered last, or the next to be tried when `LLM_MODEL` lists
+several; it is `extractive` on the offline engine. `generator_degraded` is `true` when Gemini is
+on but its last call failed, so answers are quoted passages for now. `extensions` lists the
+accepted upload types. `index_error` is empty, or says that the search index does not fit the
+embedding model, so questions may find nothing; the log has the cause and a restart retries.
 
 `status` reflects the **store**, not the model provider: it is `degraded` only when the
 document/chunk counts cannot be read, in which case `db` is `"error"` and both counts are `0`.
@@ -30,6 +39,74 @@ the same body.
 A deployment running on the offline engine (no key, or `OFFLINE_MODE=true`) reports
 `status: "ok"` with `gemini_enabled: false` and `embedder: "hashing"` — the offline engine is a
 supported mode, not a fault.
+
+---
+
+## `GET /api/settings`
+
+The owner-editable configuration. **The API key is write-only**: no response, log line or
+schema ever contains it, and `gemini_key_hint` is its last five characters — enough to tell two
+keys apart, not enough to use one.
+
+```json
+{
+  "gemini_key_set": true,
+  "gemini_key_hint": "bz-CY",
+  "offline_mode": false,
+  "llm_model": "gemini-flash-lite-latest,gemini-3.1-flash-lite",
+  "embeddings": "local",
+  "models": [
+    {"name": "gemini-flash-lite-latest", "selected": true},
+    {"name": "gemini-3-pro", "selected": false}
+  ],
+  "writable": true,
+  "needs_restart": false
+}
+```
+
+`models` is what the configured key may actually use, from one `GET /v1beta/models` call cached
+for about ten minutes. It is `[]` when there is no key, when `OFFLINE_MODE` is on (nothing calls
+out in offline mode) or when Google could not be reached — an outage must not stop the settings
+page from rendering. `selected` marks the models `llm_model` names.
+
+`writable` is `false` when `.env` cannot be replaced (bad permissions, a read-only mount, or a
+symlink, which is refused rather than followed); a change would then not survive a restart, and
+`PUT` answers **409**. `needs_restart` is always `false`: every change here is applied to the
+running process before the response is written.
+
+---
+
+## `PUT /api/settings`
+
+```json
+{"gemini_api_key": "AIza...", "offline_mode": false, "llm_model": "a,b", "embeddings": "local"}
+```
+
+Every field is optional; an omitted field is left alone. `gemini_api_key: ""` clears the key and
+the app keeps working on the offline engine. Unknown fields are a 422. The response is the
+`GET` body, already reflecting the change.
+
+Order of operations, so that a rejected change changes **nothing**: validate the values, check a
+non-empty key against Google (one `GET /v1beta/models`, the key in a header and never in the
+URL), rewrite `.env`, then rebuild the embedder, generator, retriever, pipeline and ingestor and
+swap them into the live container. `.env` is replaced atomically with a fresh file, mode `0600`;
+every other line keeps its text, its comments and its position, and a missing `.env` is seeded
+from `.env.example`. The database is not reopened — documents and conversations are untouched —
+and a switch between vector spaces re-embeds the stored chunk text through `services/reindex.py`.
+Requests already in flight keep the clients they picked up; those are closed a minute later.
+
+| Status | Meaning |
+|---|---|
+| 200 | Applied; body is the settings object |
+| 400 | Google rejected the key or could not be asked, or a value is not usable (`code: bad_request`) |
+| 403 | The request did not come from the machine the server runs on (`code: forbidden`) |
+| 409 | `.env` cannot be written, so the change would be lost on the next restart (`code: conflict`) |
+| 422 | Unknown field, wrong type, or a key over 400 characters |
+
+**The 403 is the point of this endpoint.** The server may be bound to `0.0.0.0` so the owner can
+reach it from a phone; that must not make the API key writable from the network. The peer address
+comes from the socket, never from `X-Forwarded-For` or `X-Real-IP` — those are strings a client
+types. `GET` carries no secret and is not restricted.
 
 ---
 
@@ -47,17 +124,19 @@ supported mode, not a fault.
       "pages": 87,
       "chunk_count": 189,
       "created_at": "2026-12-21T09:14:02Z",
-      "source": "sample",
-      "status": "ready"
+      "source": "upload",
+      "status": "ready",
+      "duplicate": false,
+      "has_file": false
     }
   ],
   "total_chunks": 189
 }
 ```
 
-(The figures above are the bundled `relativity.txt`: 186,905 bytes, 87 pages, 189 chunks.)
+(The figures above are `eval/documents/relativity.txt`: 186,905 bytes, 87 pages, 189 chunks.)
 
-`source` is `upload` or `sample`. `status` is `ready` for anything indexed; `processing` and
+`source` is `upload` for everything the app indexes. `status` is `ready` for anything indexed; `processing` and
 `failed` exist in the schema but ingestion is synchronous, so a document is only listed once
 it is fully indexed.
 
@@ -68,7 +147,7 @@ first line is `cover` — is titled `Relativity: The Special and General Theory`
 
 ## `POST /api/documents`
 
-`multipart/form-data`, field `file`. Accepted: `.pdf .txt .md .markdown .html .htm .docx`.
+`multipart/form-data`, field `file`. Accepted: `.pdf .txt .md .markdown .html .htm .docx .csv .xlsx .pptx`.
 
 | Status | Meaning |
 |---|---|
@@ -76,50 +155,65 @@ first line is `cover` — is titled `Relativity: The Special and General Theory`
 | 400 | No filename, empty file, or unreadable content |
 | 409 | *(not used)* — a duplicate upload returns 201 with the existing record |
 | 413 | Larger than `MAX_UPLOAD_MB` (default 10 MB) |
-| 415 | Extension not in `.pdf .txt .md .markdown .html .htm .docx` (`code: unsupported_media_type`) |
+| 415 | Extension not in `.pdf .txt .md .markdown .html .htm .docx .csv .xlsx .pptx` (`code: unsupported_media_type`) |
 
 Duplicates are detected by the SHA-256 of the bytes: re-uploading an identical file returns the
 existing document record instead of indexing it twice.
 
 ```bash
-curl -s -X POST http://127.0.0.1:8000/api/documents -F file=@data/samples/relativity.txt
+curl -s -X POST http://127.0.0.1:8000/api/documents -F file=@eval/documents/relativity.txt
 ```
 
-## `POST /api/documents/sample`
+CSV and XLSX rows are indexed with their column headers (`| Name: Asha | City: Pune |`), one page
+per sheet; a PPTX slide is one page, speaker notes included. A PDF that holds only scanned images
+is refused with a `400` that says it needs OCR.
+
+## `POST /api/documents/text`
 
 ```json
-{ "name": "relativity" }
+{ "text": "The filter lasts 90 days.", "title": "Filter notes" }
 ```
 
-Indexes a bundled sample and returns the document object with status **200** (not 201 — only
-the upload endpoint creates a client-supplied resource).
+Indexes pasted text; `201` with the document object. `title` is optional (max 120 characters) and
+falls back to the first line. `400` when the text is blank, `413` over the 1 MB body limit.
 
-| Status | Meaning |
-|---|---|
-| 200 | Indexed; body is the document object |
-| 400 | The name is empty, contains a path separator, or the sample cannot be read |
-| 404 | No bundled sample has that name |
-
-## `GET /api/samples`
+## `POST /api/documents/url`
 
 ```json
-{
-  "samples": [
-    {
-      "name": "product_handbook",
-      "title": "Meridian Analytics Platform — Product Handbook",
-      "description": "**Version 4.2 · Effective 1 March 2026 · Owner: Platform Product Group** This handbook is the single source of truth…",
-      "ingested": false
-    }
-  ]
-}
+{ "url": "https://example.com/guide" }
 ```
 
-Samples are every file with a supported extension in `SAMPLES_DIR` (default `data/samples`).
-`title` and `description` are derived from the first page of the file, so they are only as good
-as the document's opening lines — `description` is raw text, Markdown emphasis and all, and a
-client should flatten it before display. Provenance and licence notes are not samples: they
-live in `data/SOURCES.md`, outside `SAMPLES_DIR`, so they are never offered for ingestion.
+Downloads one public web page, PDF or plain-text file and indexes it; `201` with the document
+object. Anything else is a `400` whose `detail` says why in plain words. Only `http`/`https` on
+the default port, without credentials, and only hosts whose every address is on the public
+internet; up to 3 redirects, each checked the same way; at most `MAX_UPLOAD_MB` and 20 seconds.
+Pages that build their text with JavaScript have nothing to index.
+
+## `PATCH /api/documents/{id}`
+
+```json
+{ "title": "Pump guide" }
+```
+
+Renames a document (1–120 characters after stripping) and returns it. Later citations use the new
+title; answers already in a conversation keep the old one. `404` if the id is unknown.
+
+## `GET /api/documents/{id}/file`
+
+The original upload, always as an attachment (`application/octet-stream`, `nosniff`). `404` when
+the id is unknown or no original was kept, which `has_file: false` on the document tells in
+advance (a document indexed in place by the CLI has none).
+
+## `GET /api/search`
+
+`?q=carbon filter&document_ids=<id>&document_ids=<id>&limit=20` — word search over the passages,
+best first. `q` is 1–200 characters, `document_ids` is optional and repeatable, `limit` is 1–100.
+
+```json
+{ "results": [ { "chunk_id": "c3f2…", "document_id": "0f1c…", "document_title": "Pump guide", "page": 2, "heading": null, "snippet": "...the carbon filter is replaced every 90 days..." } ] }
+```
+
+The snippet is centred on the match. Search is by whole word, Latin letters and digits only.
 
 ## `DELETE /api/documents/{id}`
 
@@ -130,6 +224,35 @@ live in `data/SOURCES.md`, outside `SAMPLES_DIR`, so they are never offered for 
 Deletes the document row and, by foreign-key cascade, its chunk rows (vectors are stored on
 those rows). `404` if the id is unknown. The uploaded bytes are also unlinked from
 `UPLOAD_DIR`, after the resolved path is checked to be inside that directory.
+
+## `GET /api/documents/{id}/chunks`
+
+The document's passages in reading order, one page at a time, without vectors.
+
+| Query | Default | Meaning |
+|---|---|---|
+| `offset` | `0` | Passages to skip |
+| `limit` | `20` | Passages to return, 1–100 |
+| `around` | – | A chunk id (e.g. `citation.chunk_id`): return the page that contains it. Overrides `offset`, which comes back aligned to `limit` |
+
+```json
+{
+  "document": { "id": "0f1c…", "title": "Relativity: The Special and General Theory", "…": "…" },
+  "chunks": [ { "id": "c3f2…", "ordinal": 40, "page": 12, "heading": null, "text": "…" } ],
+  "total": 189, "offset": 40, "limit": 20, "has_more": true
+}
+```
+
+`404` if the document is unknown or `around` is not one of its passages. An `offset` past the
+end returns an empty page.
+
+## `GET /api/documents/{id}/suggestions`
+
+```json
+{ "suggestions": ["What does the handbook say about data retention?"] }
+```
+
+Zero to four questions worth asking about the document. `404` if the id is unknown.
 
 ---
 
@@ -275,6 +398,24 @@ them if the answer cited nothing). Snippets are capped at the same 240 character
 (`pipeline.SNIPPET_CHARS`, plus a trailing `...` when trimmed) as the `POST /api/chat`
 response, because both are built by `pipeline.citation_payloads`. `404` if the id is unknown.
 
+## `PATCH /api/conversations/{id}`
+
+```json
+{ "title": "Speed of light" }
+```
+
+Renames the conversation and returns its summary (`id`, `title`, `created_at`,
+`message_count`). The title is stripped and must then be 1–120 characters (`422` otherwise).
+Renaming does not change the order of the list. `404` if the id is unknown.
+
+## `DELETE /api/conversations/{id}`
+
+```json
+{ "deleted": true }
+```
+
+Deletes the conversation with its messages and their feedback. `404` if the id is unknown.
+
 ## `POST /api/feedback`
 
 ```json
@@ -295,15 +436,17 @@ characters). An unknown `message_id` returns `404 not_found`.
 Non-2xx responses use FastAPI's shape plus a `code`:
 
 ```json
-{ "detail": "Unsupported file type .exe. Supported types: .docx, .htm, .html, .markdown, .md, .pdf, .txt.", "code": "unsupported_media_type" }
+{ "detail": "Unsupported file type .exe. Supported types: .csv, .docx, .htm, .html, .markdown, .md, .pdf, .pptx, .txt, .xlsx.", "code": "unsupported_media_type" }
 ```
 
 | Status | `code` | When |
 |---|---|---|
-| 400 | `bad_request` | Empty upload, missing filename, unreadable document, unknown sample name, blank question |
-| 404 | `not_found` | Unknown document, conversation, sample, or feedback `message_id` |
+| 400 | `bad_request` | Empty upload, missing filename, unreadable document, unreadable or non-public web address, blank question or text |
+| 403 | `forbidden` | `PUT /api/settings` from anywhere but the machine the server runs on |
+| 404 | `not_found` | Unknown document, conversation, or feedback `message_id` |
 | 413 | `payload_too_large` | Upload over `MAX_UPLOAD_MB`; a non-upload `/api/` body over 1 MB |
-| 415 | `unsupported_media_type` | Upload extension outside `.pdf .txt .md .markdown .html .htm .docx` |
-| 422 | `validation_error` | Schema violation: missing or oversized `question` (over 4000 characters), more than 50 `document_ids`, `top_k` out of range, bad `rating` |
+| 415 | `unsupported_media_type` | Upload extension outside `.pdf .txt .md .markdown .html .htm .docx .csv .xlsx .pptx` |
+| 422 | `validation_error` | Schema violation: missing or oversized `question` (over 4000 characters), more than 50 `document_ids`, `top_k` out of range, bad `rating`, blank or over-long conversation title, `limit`/`offset` out of range |
 | 500 | `internal_error` | Unexpected server error (details logged, never returned) |
+| 409 | `conflict` | `PUT /api/settings` cannot write `.env` |
 | 503 | `service_unavailable` | The answering pipeline raised (retrieval, generation or persistence), or `GET /api/health` cannot reach the store |

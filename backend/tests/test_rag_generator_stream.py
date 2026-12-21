@@ -19,6 +19,7 @@ Offline throughout: ``httpx.MockTransport``, no API key, no network.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from typing import Any
 
@@ -310,95 +311,32 @@ def test_degraded_is_reset_by_the_next_generate() -> None:
 # --------------------------------------------------------------------------- #
 # finding 18 — Retry-After is honoured (and capped)
 # --------------------------------------------------------------------------- #
-def test_retry_after_is_honoured(_no_sleep: list[float]) -> None:
-    """``retry-after: 7`` used to be retried after 0.5s, re-hitting the key."""
+def test_the_retry_delay_honours_the_provider_within_reason() -> None:
+    delay = generator_module._retry_delay
+    assert delay(0) == 0.5
+    assert delay(0, 7.0) == 7.0
+    assert delay(0, 3600.0) == RETRY_AFTER_CAP_SECONDS
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+def test_a_retry_that_would_come_too_late_is_not_waited_for(streaming: bool) -> None:
+    """The reader gets quotes now rather than an answer in ten seconds."""
     calls = {"n": 0}
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls["n"] += 1
-        if calls["n"] == 1:
-            return httpx.Response(
-                429,
-                json={"error": {"message": "rate limited"}},
-                headers={"retry-after": "7"},
-            )
         return httpx.Response(
-            200, json={"candidates": [{"content": {"parts": [{"text": "ok [1]."}]}}]}
+            429, json={"error": {"message": "rate limited"}}, headers={"retry-after": "9"}
         )
 
     generator = _generator(handler)
-
-    answer = generator.generate(QUESTION, [_context()])
-
-    assert answer.text == "ok [1]."
-    assert answer.degraded is False
-    assert _no_sleep == [pytest.approx(7.0)]
-
-
-def test_retry_after_is_capped(_no_sleep: list[float]) -> None:
-    """A provider asking for an hour must not park the request thread for an hour."""
-    calls = {"n": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return httpx.Response(
-                429,
-                json={"error": {"message": "rate limited"}},
-                headers={"retry-after": "3600"},
-            )
-        return httpx.Response(
-            200, json={"candidates": [{"content": {"parts": [{"text": "ok [1]."}]}}]}
-        )
-
-    generator = _generator(handler)
-
-    generator.generate(QUESTION, [_context()])
-
-    assert _no_sleep == [pytest.approx(RETRY_AFTER_CAP_SECONDS)]
-
-
-def test_retry_after_is_honoured_on_the_stream_path(_no_sleep: list[float]) -> None:
-    calls = {"n": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return httpx.Response(
-                429,
-                json={"error": {"message": "rate limited"}},
-                headers={"retry-after": "4"},
-            )
-        return httpx.Response(200, text=GOOD_SSE, headers=SSE_HEADERS)
-
-    generator = _generator(handler)
-
-    streamed = "".join(generator.stream(QUESTION, [_context()]))
-
-    assert streamed == "Light is constant [1]."
-    assert _no_sleep == [pytest.approx(4.0)]
-
-
-def test_a_junk_retry_after_falls_back_to_the_backoff(_no_sleep: list[float]) -> None:
-    calls = {"n": 0}
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls["n"] += 1
-        if calls["n"] == 1:
-            return httpx.Response(
-                429,
-                json={"error": {"message": "rate limited"}},
-                headers={"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"},
-            )
-        return httpx.Response(
-            200, json={"candidates": [{"content": {"parts": [{"text": "ok [1]."}]}}]}
-        )
-
-    generator = _generator(handler)
-
-    generator.generate(QUESTION, [_context()])
-
-    assert _no_sleep == [pytest.approx(0.5)]  # BACKOFF_BASE_SECONDS, unchanged
+    started = time.monotonic()
+    if streaming:
+        assert "".join(generator.stream(QUESTION, [_context()]))
+    else:
+        assert generator.generate(QUESTION, [_context()]).degraded
+    assert generator.degraded and calls["n"] == 1
+    assert time.monotonic() - started < 2
 
 
 # --------------------------------------------------------------------------- #

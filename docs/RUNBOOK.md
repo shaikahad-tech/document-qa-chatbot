@@ -15,12 +15,12 @@ python -m uvicorn backend.app.main:app --reload --port 8000
 ```
 
 Open <http://127.0.0.1:8000>. The sidebar shows a health chip: **Gemini live** or
-**offline fallback**. Click *Load sample document*, then ask something the document answers.
+**offline fallback**. Add a document with *Add*, then ask something it answers.
 
 ```bash
 make install   # same as above, plus .env
 make run       # no --reload
-make test      # 589 tests, no network needed
+make test      # no network needed
 make eval      # offline retrieval-quality report (writes eval/report.json)
 ```
 
@@ -69,7 +69,7 @@ secrets.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Health chip says *offline fallback* with a key set | key blank/whitespace, or `OFFLINE_MODE=true` | check `.env`, restart |
-| `415 Unsupported file type` | extension not in `.pdf .txt .md .markdown .html .htm .docx` | convert, or upload the text |
+| `415 Unsupported file type` | extension not in `.pdf .txt .md .markdown .html .htm .docx .csv .xlsx .pptx` | convert, or upload the text |
 | `413` | file over `MAX_UPLOAD_MB` (10) | raise the cap or split the file |
 | `400 … no extractable text` | scanned PDF with no text layer | OCR it first |
 | Every answer is the refusal sentence | nothing indexed, or nothing scored above `MIN_SCORE` | load a document; lower `MIN_SCORE` |
@@ -82,9 +82,8 @@ secrets.
 
 ```bash
 curl -s localhost:8000/api/health | jq
-curl -s localhost:8000/api/samples | jq '.samples[].name'
-curl -s -X POST localhost:8000/api/documents/sample \
-     -H 'content-type: application/json' -d '{"name":"relativity"}' | jq '.title, .chunk_count'
+curl -s -X POST localhost:8000/api/documents \
+     -F file=@eval/documents/relativity.txt | jq '.title, .chunk_count'
 curl -s -X POST localhost:8000/api/chat -H 'content-type: application/json' \
      -d '{"question":"What is the principle of equivalence?"}' | jq '.answer, .grounded'
 ```
@@ -116,3 +115,61 @@ The image runs as a non-root user, keeps `data/` on a volume so documents surviv
 and has a `HEALTHCHECK` against `/api/health` (verified: the health command exits 0 against a
 running server). `docker build` and `docker run` themselves could not be executed in the
 environment that produced this document — no Docker daemon — so the build is unverified.
+
+## 10 Deploying to Vercel with Neon Postgres
+
+A Vercel function has no writable disk, so the SQLite file and the uploads
+directory cannot live there. `DATABASE_URL` switches the store onto a managed
+Postgres instead; everything that matters — documents, chunks, vectors, chats
+and feedback — is in that database and survives every cold start.
+
+What does **not** survive: the original uploaded file. It is written to `/tmp`,
+which is per-instance, so the "Download the original" link disappears once the
+instance that received the upload is recycled. Answers, citations and the
+reader are unaffected, because they read chunk text from Postgres.
+
+### Steps
+
+1. **Create a Neon project** and copy its pooled connection string. It looks
+   like `postgresql://user:password@ep-x-y.region.aws.neon.tech/neondb?sslmode=require`.
+2. **Sign in to Vercel** (`npx vercel login`) and link the repository
+   (`npx vercel link`).
+3. **Set the environment variables** on the Vercel project:
+
+   ```
+   npx vercel env add DATABASE_URL production   # the Neon string
+   npx vercel env add GEMINI_API_KEY production # from aistudio.google.com/apikey
+   npx vercel env add UPLOAD_DIR production     # /tmp/docqa-uploads
+   ```
+
+   Attaching Neon from the project's **Storage** tab sets `DATABASE_URL` for
+   you, which is easier than copying the string by hand.
+
+   `UPLOAD_DIR` matters: the default is `data/uploads` inside the deployment,
+   which is read-only. `/tmp` is the one writable path a function has.
+
+4. **Deploy**: `npx vercel deploy --prod`.
+
+Vercel's FastAPI preset finds the app through `[tool.vercel] entrypoint` in
+`pyproject.toml`; there is no separate serverless handler to maintain.
+
+The schema creates itself on first boot — `VectorStore.init_schema` is
+idempotent and runs on every start, so there is no migration step.
+
+### Checking the port locally
+
+The Postgres path has its own tests, skipped unless a server is named:
+
+```
+docker run -d --name docqa-pg -e POSTGRES_PASSWORD=dev \
+    -e POSTGRES_DB=docqa -p 55432:5432 postgres:16-alpine
+TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/docqa \
+    python -m pytest backend/tests/test_store_postgres.py
+```
+
+To run the whole app against it:
+
+```
+DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/docqa \
+    python -m uvicorn backend.app.main:app --port 8001
+```

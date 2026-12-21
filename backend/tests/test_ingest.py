@@ -47,7 +47,6 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
         offline_mode=True,
         db_path=tmp_path / "docqa.sqlite3",
         upload_dir=tmp_path / "uploads",
-        samples_dir=tmp_path / "samples",
         max_upload_mb=1,
         chunk_size_words=60,
         chunk_overlap_words=10,
@@ -307,96 +306,6 @@ def test_derive_title_falls_back_to_stem() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# samples
-# --------------------------------------------------------------------------- #
-def _write_samples(settings: Settings) -> None:
-    settings.samples_dir.mkdir(parents=True, exist_ok=True)
-    (settings.samples_dir / "relativity.md").write_text(
-        "# Relativity\n\n" + PARAGRAPH, encoding="utf-8"
-    )
-    (settings.samples_dir / "product_handbook.txt").write_text(
-        "Product Handbook\n\n" + PARAGRAPH, encoding="utf-8"
-    )
-    (settings.samples_dir / "ignore.json").write_text("{}", encoding="utf-8")
-
-
-def test_list_samples_uses_file_stems(tmp_path: Path) -> None:
-    settings = make_settings(tmp_path)
-    _write_samples(settings)
-    ingestor, _store = make_ingestor(settings)
-
-    samples = ingestor.list_samples()
-
-    names = [sample["name"] for sample in samples]
-    assert names == ["product_handbook", "relativity"]
-    assert "ignore" not in names
-    for sample in samples:
-        assert set(sample) == {"name", "title", "description", "ingested"}
-        assert sample["title"]
-        assert sample["description"]
-        assert sample["ingested"] is False
-
-
-def test_ingest_sample_marks_it_ingested(tmp_path: Path) -> None:
-    settings = make_settings(tmp_path)
-    _write_samples(settings)
-    ingestor, store = make_ingestor(settings)
-
-    document = ingestor.ingest_sample("relativity")
-
-    assert document["source"] == "sample"
-    assert document["chunk_count"] >= 1
-    assert "Relativity" in document["title"]
-    assert len(store.list_documents()) == 1
-
-    samples = {sample["name"]: sample for sample in ingestor.list_samples()}
-    assert samples["relativity"]["ingested"] is True
-    assert samples["product_handbook"]["ingested"] is False
-
-
-def test_ingest_sample_is_idempotent(tmp_path: Path) -> None:
-    settings = make_settings(tmp_path)
-    _write_samples(settings)
-    ingestor, store = make_ingestor(settings)
-
-    first = ingestor.ingest_sample("relativity")
-    second = ingestor.ingest_sample("relativity")
-
-    assert first["id"] == second["id"]
-    assert len(store.list_documents()) == 1
-
-
-def test_ingest_unknown_sample_raises(tmp_path: Path) -> None:
-    settings = make_settings(tmp_path)
-    _write_samples(settings)
-    ingestor, _store = make_ingestor(settings)
-
-    with pytest.raises(IngestionError):
-        ingestor.ingest_sample("does-not-exist")
-
-
-def test_ingest_sample_rejects_path_traversal(tmp_path: Path) -> None:
-    settings = make_settings(tmp_path)
-    _write_samples(settings)
-    ingestor, _store = make_ingestor(settings)
-
-    with pytest.raises(IngestionError):
-        ingestor.ingest_sample("../secrets")
-
-
-def test_list_samples_without_directory_is_empty(tmp_path: Path) -> None:
-    settings = make_settings(tmp_path)
-    ingestor, _store = make_ingestor(settings)
-    for entry in settings.samples_dir.iterdir():
-        entry.unlink()
-    settings.samples_dir.rmdir()
-
-    assert ingestor.list_samples() == []
-
-
-# --------------------------------------------------------------------------- #
-# upload files: written once, removed on failure and on delete
-# --------------------------------------------------------------------------- #
 def _stored_files(settings: Settings) -> list[Path]:
     return sorted(path for path in settings.upload_dir.iterdir() if path.is_file())
 
@@ -612,11 +521,11 @@ def test_markdown_title_prefers_h1_over_h2(tmp_path: Path) -> None:
     assert document["title"] == "Widget Assembly Guide"
 
 
-def test_bundled_book_title_is_not_its_front_matter() -> None:
-    """The reported bug: the sample book's title came back as "cover"."""
-    book = Path(__file__).resolve().parents[2] / "data" / "samples" / "relativity.txt"
+def test_book_title_is_not_its_front_matter() -> None:
+    """The reported bug: the book's title came back as "cover"."""
+    book = Path(__file__).resolve().parents[2] / "eval" / "documents" / "relativity.txt"
     if not book.is_file():
-        pytest.skip("bundled sample is not present")
+        pytest.skip("the evaluation document is not present")
 
     pages = load_document(book, "text/plain")
 
@@ -726,7 +635,7 @@ def test_a_duplicate_upload_reports_the_callers_own_filename(tmp_path: Path) -> 
 
 
 def test_ingest_file_enforces_the_upload_size_cap(tmp_path: Path) -> None:
-    """The sample/CLI path used to bypass ``max_upload_mb`` entirely (F17)."""
+    """The CLI path used to bypass ``max_upload_mb`` entirely (F17)."""
     settings = make_settings(tmp_path)  # max_upload_mb=1
     ingestor, store = make_ingestor(settings)
     oversized = tmp_path / "huge.txt"

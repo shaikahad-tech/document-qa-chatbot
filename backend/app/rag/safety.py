@@ -23,6 +23,7 @@ import re
 __all__ = [
     "INJECTION_RULES",
     "detect_injection",
+    "neutralise_citation_markers",
     "neutralise_markup",
     "wrap_context",
 ]
@@ -51,7 +52,7 @@ def detect_injection(text: str) -> list[str]:
 
 def neutralise_markup(text: str) -> str:
     """Defang tags that could close or forge a context block."""
-    return re.sub(r"<\s*(/?)\s*(context|system|instructions?)\b", r"&lt;\1\2", text, flags=re.IGNORECASE)
+    return re.sub(r"<\s*(/?)\s*(context|conversation|system|instructions?)\b", r"&lt;\1\2", text, flags=re.IGNORECASE)
 
 
 #: A bracketed number inside a document looks exactly like a citation the model

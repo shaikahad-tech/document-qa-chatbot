@@ -1,4 +1,4 @@
-# Sample documents
+# Evaluation documents
 
 ## relativity.txt
 

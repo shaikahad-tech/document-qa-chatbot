@@ -32,7 +32,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import math
-import re
 import time
 from collections.abc import Iterable
 from typing import Any, Protocol, runtime_checkable
@@ -40,6 +39,8 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from ..config import Settings
+from .sentences import STOPWORDS
+from .types import WORD_RE
 
 logger = logging.getLogger(__name__)
 
@@ -60,7 +61,6 @@ RETRYABLE_STATUS = frozenset({429, 500, 502, 503, 504})
 MAX_ATTEMPTS = 3
 BACKOFF_BASE_SECONDS = 0.5
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
 class EmbeddingError(RuntimeError):
@@ -388,12 +388,15 @@ class HashingEmbedder:
         return [self._vector(text) for text in texts]
 
     def embed_query(self, text: str) -> list[float]:
-        return self._vector(text)
+        # Function words match every long passage; left in, they rank a big
+        # document above the short one that has the answer.
+        words = WORD_RE.findall((text or "").lower())
+        return self._vector(" ".join(word for word in words if word not in STOPWORDS) or text)
 
     # -- internals --------------------------------------------------------- #
     def _vector(self, text: str) -> list[float]:
         buckets = np.zeros(self.dim, dtype=np.float64)
-        tokens = _TOKEN_RE.findall((text or "").lower())
+        tokens = WORD_RE.findall((text or "").lower())
         if not tokens:
             return [0.0] * self.dim
 
@@ -444,10 +447,8 @@ class FallbackEmbedder:
     missing or the provider is down at start-up) stays a plain availability
     fallback, because then the index only ever contains one space.
 
-    The record is per process: vectors persisted by an earlier run are not
-    visible here, so the guard cannot see a switch that happened across a
-    restart. ``space`` is reported alongside the embedder name for exactly that
-    reason -- compare it before trusting an old index.
+    The record is per process; a switch across a restart is handled by
+    ``services.reindex``, which compares ``space`` with the one in the database.
     """
 
     def __init__(
@@ -481,6 +482,11 @@ class FallbackEmbedder:
     def space(self) -> str:
         """The vector space vectors are being produced in right now."""
         return self._fallback_space if self._degraded else self._primary_space
+
+    @property
+    def primary(self) -> Embedder:
+        """The wrapped provider, for work that must fail rather than degrade."""
+        return self._primary
 
     @property
     def primary_space(self) -> str:
@@ -588,7 +594,7 @@ class FallbackEmbedder:
 # --------------------------------------------------------------------------- #
 def get_embedder(settings: Settings) -> Embedder:
     """Return the embedder the application should use for this configuration."""
-    if settings.gemini_enabled:
+    if settings.gemini_enabled and settings.embeddings == "gemini":
         primary = GeminiEmbedder(
             api_key=settings.gemini_api_key or "",
             model=settings.embed_model,

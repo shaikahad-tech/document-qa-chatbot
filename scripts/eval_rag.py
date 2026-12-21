@@ -29,9 +29,9 @@ uses Gemini for embeddings and generation when ``GEMINI_API_KEY`` is set and
 
 Examples
 --------
-    python scripts/eval_rag.py --doc data/samples/relativity.txt --offline
-    python scripts/eval_rag.py --doc data/samples/relativity.txt --k 3 --out eval/report.json
-    GEMINI_API_KEY=... python scripts/eval_rag.py --doc data/samples/relativity.txt
+    python scripts/eval_rag.py --doc eval/documents/relativity.txt --offline
+    python scripts/eval_rag.py --doc eval/documents/relativity.txt --k 3 --out eval/report.json
+    GEMINI_API_KEY=... python scripts/eval_rag.py --doc eval/documents/relativity.txt
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ for _path in (str(BACKEND_DIR), str(REPO_ROOT)):
 
 DEFAULT_GOLDEN = REPO_ROOT / "eval" / "golden_qa.json"
 DEFAULT_OUT = REPO_ROOT / "eval" / "rag_report.json"
-DEFAULT_SAMPLE = REPO_ROOT / "data" / "samples" / "relativity.txt"
+DEFAULT_DOCUMENT = REPO_ROOT / "eval" / "documents" / "relativity.txt"
 
 PASS_KEYWORD_THRESHOLD = 0.6
 UNANSWERABLE = "unanswerable"
@@ -105,7 +105,6 @@ def build_settings(args: argparse.Namespace, workdir: Path):
         offline_mode=bool(args.offline) or not gemini_key,
         db_path=workdir / "eval.sqlite3",
         upload_dir=workdir / "uploads",
-        samples_dir=workdir / "samples",
         top_k=args.k,
         min_score=args.min_score,
     )
@@ -127,7 +126,7 @@ def build_graph(settings):
     from app.rag.store import VectorStore
     from app.services.ingest import Ingestor
 
-    store = VectorStore(settings.db_path)
+    store = VectorStore(settings.store_location)
     store.init_schema()
     embedder = get_embedder(settings)
     retriever = Retriever(embedder, store, settings)
@@ -291,8 +290,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--doc",
         type=Path,
-        default=DEFAULT_SAMPLE,
-        help=f"document to evaluate against (default: {DEFAULT_SAMPLE.relative_to(REPO_ROOT)})",
+        default=DEFAULT_DOCUMENT,
+        help=f"document to evaluate against (default: {DEFAULT_DOCUMENT.relative_to(REPO_ROOT)})",
     )
     parser.add_argument(
         "--golden",

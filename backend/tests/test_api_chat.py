@@ -21,6 +21,7 @@ if str(BACKEND_ROOT) not in sys.path:
 from app.config import Settings
 from app.main import create_app
 from app.models import MESSAGE_PAGE_DEFAULT, MESSAGE_PAGE_MAX
+from app.services.fetch import FetchedFile
 
 PARAGRAPH = (
     "Relativity is a theory of space and time published by Albert Einstein. "
@@ -38,7 +39,8 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
         offline_mode=True,
         db_path=tmp_path / "docqa.sqlite3",
         upload_dir=tmp_path / "uploads",
-        samples_dir=tmp_path / "samples",
+        # Never the repository's own .env: these tests write this file.
+        env_path=tmp_path / ".env",
         max_upload_mb=1,
         chunk_size_words=60,
         chunk_overlap_words=10,
@@ -367,8 +369,8 @@ def test_endpoints_use_the_container_from_app_state(tmp_path: Path) -> None:
         def get_conversation(self, conversation_id):
             return {"id": conversation_id, "title": "Fake", "messages": []}
 
-        def add_message(self, conversation_id, role, content, citations=None):
-            return f"fake-{role}-message"
+        def add_turn(self, conversation_id, question, answer, citations=None):
+            return "fake-assistant-message"
 
     app.state.container = SimpleNamespace(
         settings=settings,
@@ -572,7 +574,7 @@ def test_chat_reports_a_failed_write_as_503(tmp_path: Path) -> None:
         def boom(*args, **kwargs):
             raise RuntimeError("disk full")
 
-        container.store.add_message = boom
+        container.store.add_turn = boom
 
         response = client.post("/api/chat", json={"question": "What is relativity?"})
 
@@ -791,7 +793,6 @@ def test_chat_accepts_well_typed_fields(tmp_path: Path) -> None:
     [
         ("/api/feedback", {"message_id": 5, "rating": "up"}),
         ("/api/feedback", {"message_id": "m", "rating": "up", "comment": 5}),
-        ("/api/documents/sample", {"name": 5}),
     ],
 )
 def test_other_request_models_are_strict_too(path: str, payload: dict, tmp_path: Path) -> None:
@@ -862,15 +863,24 @@ def test_conversation_pagination_is_bounded(params: dict, tmp_path: Path) -> Non
 #: 500 for an unhandled error.
 DOCUMENTED_STATUS_CODES: dict[tuple[str, str], set[int]] = {
     ("GET", "/api/health"): {200, 503},
+    ("GET", "/api/settings"): {200},
+    ("PUT", "/api/settings"): {200, 400, 403, 409},
     ("GET", "/api/documents"): {200},
     ("POST", "/api/documents"): {201, 400, 413, 415},
-    ("POST", "/api/documents/sample"): {200, 400, 404},
-    ("GET", "/api/samples"): {200},
     ("DELETE", "/api/documents/{document_id}"): {200, 404},
+    ("POST", "/api/documents/text"): {201, 400, 413, 422},
+    ("POST", "/api/documents/url"): {201, 400, 413, 422},
+    ("PATCH", "/api/documents/{document_id}"): {200, 404, 413, 422},
+    ("GET", "/api/documents/{document_id}/file"): {200, 404},
+    ("GET", "/api/search"): {200, 422},
+    ("GET", "/api/documents/{document_id}/chunks"): {200, 404, 422},
+    ("GET", "/api/documents/{document_id}/suggestions"): {200, 404},
     ("POST", "/api/chat"): {200, 400, 404, 413, 422, 503},
     ("POST", "/api/chat/stream"): {200, 400, 404, 413, 422},
     ("GET", "/api/conversations"): {200},
     ("GET", "/api/conversations/{conversation_id}"): {200, 404, 422},
+    ("PATCH", "/api/conversations/{conversation_id}"): {200, 404, 413, 422},
+    ("DELETE", "/api/conversations/{conversation_id}"): {200, 404},
     ("POST", "/api/feedback"): {200, 400, 404, 413, 422},
 }
 
@@ -882,14 +892,35 @@ def _boom(*_args, **_kwargs):
     raise RuntimeError("disk on fire")
 
 
-def _write_sample(settings: Settings) -> None:
-    (settings.samples_dir / "demo.md").write_text(
-        "# Demo\n\nA bundled sample used by the status-code walk.\n", encoding="utf-8"
-    )
+def _loopback(client: TestClient) -> TestClient:
+    """The same app, reached from this machine: ``PUT /api/settings`` needs that."""
+    return TestClient(client.app, raise_server_exceptions=False, client=("127.0.0.1", 51515))
 
 
 def _p_health_ok(client: TestClient, _settings: Settings):
     return client.get("/api/health")
+
+
+def _p_settings(client: TestClient, _settings: Settings):
+    return client.get("/api/settings")
+
+
+def _p_settings_put(client: TestClient, _settings: Settings):
+    return _loopback(client).put("/api/settings", json={"llm_model": "gemini-flash-lite-latest"})
+
+
+def _p_settings_blank_model(client: TestClient, _settings: Settings):
+    return _loopback(client).put("/api/settings", json={"llm_model": " , "})
+
+
+def _p_settings_remote(client: TestClient, _settings: Settings):
+    # The default test peer is "testclient", which is not a loopback address.
+    return client.put("/api/settings", json={"offline_mode": True})
+
+
+def _p_settings_unwritable(client: TestClient, settings: Settings):
+    settings.env_path.symlink_to(settings.env_path.with_name("elsewhere.conf"))
+    return _loopback(client).put("/api/settings", json={"offline_mode": True})
 
 
 def _p_health_degraded(client: TestClient, _settings: Settings):
@@ -920,23 +951,6 @@ def _p_upload_unsupported(client: TestClient, _settings: Settings):
     return client.post(
         "/api/documents", files={"file": ("a.exe", b"MZ", "application/octet-stream")}
     )
-
-
-def _p_sample_indexed(client: TestClient, settings: Settings):
-    _write_sample(settings)
-    return client.post("/api/documents/sample", json={"name": "demo"})
-
-
-def _p_sample_rejected(client: TestClient, _settings: Settings):
-    return client.post("/api/documents/sample", json={"name": "../escape"})
-
-
-def _p_sample_unknown(client: TestClient, _settings: Settings):
-    return client.post("/api/documents/sample", json={"name": "no-such-sample"})
-
-
-def _p_samples(client: TestClient, _settings: Settings):
-    return client.get("/api/samples")
 
 
 def _p_delete_document(client: TestClient, _settings: Settings):
@@ -971,7 +985,7 @@ def _p_chat_invalid(client: TestClient, _settings: Settings):
 
 def _p_chat_unavailable(client: TestClient, _settings: Settings):
     upload(client, "relativity.txt", PARAGRAPH)
-    client.app.state.container.store.add_message = _boom
+    client.app.state.container.store.add_turn = _boom
     return client.post("/api/chat", json={"question": "What is relativity?"})
 
 
@@ -1044,19 +1058,140 @@ def _p_feedback_invalid(client: TestClient, _settings: Settings):
     return client.post("/api/feedback", json={"message_id": "m", "rating": "sideways"})
 
 
+def _indexed_document(client: TestClient) -> str:
+    upload = client.post("/api/documents", files={"file": ("d.txt", b"A short note about pumps.")})
+    return upload.json()["id"]
+
+
+def _p_text(client: TestClient, _settings: Settings):
+    return client.post("/api/documents/text", json={"text": "A note about pumps."})
+
+
+def _p_text_blank(client: TestClient, _settings: Settings):
+    return client.post("/api/documents/text", json={"text": "  "})
+
+
+def _p_text_oversized(client: TestClient, _settings: Settings):
+    return client.post("/api/documents/text", json=_OVERSIZED_JSON)
+
+
+def _p_text_invalid(client: TestClient, _settings: Settings):
+    return client.post("/api/documents/text", json={"text": 5})
+
+
+def _p_url(client: TestClient, _settings: Settings):
+    async def fetched(_url: str, _limit: int) -> FetchedFile:
+        return FetchedFile(b"<h1>Pumps</h1><p>They move water.</p>", "pumps.html", "text/html")
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("app.api.routes.fetch_url", fetched)
+        return client.post("/api/documents/url", json={"url": "https://example.com/pumps"})
+
+
+def _p_url_private(client: TestClient, _settings: Settings):
+    return client.post("/api/documents/url", json={"url": "http://127.0.0.1/"})
+
+
+def _p_url_oversized(client: TestClient, _settings: Settings):
+    return client.post("/api/documents/url", json=_OVERSIZED_JSON)
+
+
+def _p_url_invalid(client: TestClient, _settings: Settings):
+    return client.post("/api/documents/url", json={})
+
+
+def _p_rename_document(client: TestClient, _settings: Settings):
+    return client.patch(f"/api/documents/{_indexed_document(client)}", json={"title": "Pumps"})
+
+
+def _p_rename_document_unknown(client: TestClient, _settings: Settings):
+    return client.patch("/api/documents/missing", json={"title": "Pumps"})
+
+
+def _p_rename_document_oversized(client: TestClient, _settings: Settings):
+    return client.patch("/api/documents/missing", json=_OVERSIZED_JSON)
+
+
+def _p_rename_document_blank(client: TestClient, _settings: Settings):
+    return client.patch("/api/documents/missing", json={"title": " "})
+
+
+def _p_file(client: TestClient, _settings: Settings):
+    return client.get(f"/api/documents/{_indexed_document(client)}/file")
+
+
+def _p_file_unknown(client: TestClient, _settings: Settings):
+    return client.get("/api/documents/missing/file")
+
+
+def _p_search(client: TestClient, _settings: Settings):
+    return client.get("/api/search?q=pumps")
+
+
+def _p_search_blank(client: TestClient, _settings: Settings):
+    return client.get("/api/search?q=%20")
+
+
+def _p_chunks(client: TestClient, _settings: Settings):
+    return client.get(f"/api/documents/{_indexed_document(client)}/chunks")
+
+
+def _p_chunks_unknown(client: TestClient, _settings: Settings):
+    return client.get("/api/documents/missing/chunks")
+
+
+def _p_chunks_bad_page(client: TestClient, _settings: Settings):
+    return client.get("/api/documents/missing/chunks?limit=101")
+
+
+def _p_suggestions(client: TestClient, _settings: Settings):
+    return client.get(f"/api/documents/{_indexed_document(client)}/suggestions")
+
+
+def _p_suggestions_unknown(client: TestClient, _settings: Settings):
+    return client.get("/api/documents/missing/suggestions")
+
+
+def _p_rename(client: TestClient, _settings: Settings):
+    conversation = client.post("/api/chat", json={"question": "hi"}).json()["conversation_id"]
+    return client.patch(f"/api/conversations/{conversation}", json={"title": "Pumps"})
+
+
+def _p_rename_unknown(client: TestClient, _settings: Settings):
+    return client.patch("/api/conversations/missing", json={"title": "Pumps"})
+
+
+def _p_rename_oversized(client: TestClient, _settings: Settings):
+    return client.patch("/api/conversations/missing", json=_OVERSIZED_JSON)
+
+
+def _p_rename_blank(client: TestClient, _settings: Settings):
+    return client.patch("/api/conversations/missing", json={"title": "  "})
+
+
+def _p_delete_conversation(client: TestClient, _settings: Settings):
+    conversation = client.post("/api/chat", json={"question": "hi"}).json()["conversation_id"]
+    return client.delete(f"/api/conversations/{conversation}")
+
+
+def _p_delete_conversation_unknown(client: TestClient, _settings: Settings):
+    return client.delete("/api/conversations/missing")
+
+
 #: One reachable request per documented (route, status) pair.
 STATUS_CODE_PROBES: list[tuple[tuple[str, str], int, object]] = [
     (("GET", "/api/health"), 200, _p_health_ok),
     (("GET", "/api/health"), 503, _p_health_degraded),
+    (("GET", "/api/settings"), 200, _p_settings),
+    (("PUT", "/api/settings"), 200, _p_settings_put),
+    (("PUT", "/api/settings"), 400, _p_settings_blank_model),
+    (("PUT", "/api/settings"), 403, _p_settings_remote),
+    (("PUT", "/api/settings"), 409, _p_settings_unwritable),
     (("GET", "/api/documents"), 200, _p_documents),
     (("POST", "/api/documents"), 201, _p_upload_created),
     (("POST", "/api/documents"), 400, _p_upload_empty),
     (("POST", "/api/documents"), 413, _p_upload_too_large),
     (("POST", "/api/documents"), 415, _p_upload_unsupported),
-    (("POST", "/api/documents/sample"), 200, _p_sample_indexed),
-    (("POST", "/api/documents/sample"), 400, _p_sample_rejected),
-    (("POST", "/api/documents/sample"), 404, _p_sample_unknown),
-    (("GET", "/api/samples"), 200, _p_samples),
     (("DELETE", "/api/documents/{document_id}"), 200, _p_delete_document),
     (("DELETE", "/api/documents/{document_id}"), 404, _p_delete_unknown),
     (("POST", "/api/chat"), 200, _p_chat),
@@ -1074,6 +1209,33 @@ STATUS_CODE_PROBES: list[tuple[tuple[str, str], int, object]] = [
     (("GET", "/api/conversations/{conversation_id}"), 200, _p_conversation),
     (("GET", "/api/conversations/{conversation_id}"), 404, _p_conversation_unknown),
     (("GET", "/api/conversations/{conversation_id}"), 422, _p_conversation_bad_page),
+    (("POST", "/api/documents/text"), 201, _p_text),
+    (("POST", "/api/documents/text"), 400, _p_text_blank),
+    (("POST", "/api/documents/text"), 413, _p_text_oversized),
+    (("POST", "/api/documents/text"), 422, _p_text_invalid),
+    (("POST", "/api/documents/url"), 201, _p_url),
+    (("POST", "/api/documents/url"), 400, _p_url_private),
+    (("POST", "/api/documents/url"), 413, _p_url_oversized),
+    (("POST", "/api/documents/url"), 422, _p_url_invalid),
+    (("PATCH", "/api/documents/{document_id}"), 200, _p_rename_document),
+    (("PATCH", "/api/documents/{document_id}"), 404, _p_rename_document_unknown),
+    (("PATCH", "/api/documents/{document_id}"), 413, _p_rename_document_oversized),
+    (("PATCH", "/api/documents/{document_id}"), 422, _p_rename_document_blank),
+    (("GET", "/api/documents/{document_id}/file"), 200, _p_file),
+    (("GET", "/api/documents/{document_id}/file"), 404, _p_file_unknown),
+    (("GET", "/api/search"), 200, _p_search),
+    (("GET", "/api/search"), 422, _p_search_blank),
+    (("GET", "/api/documents/{document_id}/chunks"), 200, _p_chunks),
+    (("GET", "/api/documents/{document_id}/chunks"), 404, _p_chunks_unknown),
+    (("GET", "/api/documents/{document_id}/chunks"), 422, _p_chunks_bad_page),
+    (("GET", "/api/documents/{document_id}/suggestions"), 200, _p_suggestions),
+    (("GET", "/api/documents/{document_id}/suggestions"), 404, _p_suggestions_unknown),
+    (("PATCH", "/api/conversations/{conversation_id}"), 200, _p_rename),
+    (("PATCH", "/api/conversations/{conversation_id}"), 404, _p_rename_unknown),
+    (("PATCH", "/api/conversations/{conversation_id}"), 413, _p_rename_oversized),
+    (("PATCH", "/api/conversations/{conversation_id}"), 422, _p_rename_blank),
+    (("DELETE", "/api/conversations/{conversation_id}"), 200, _p_delete_conversation),
+    (("DELETE", "/api/conversations/{conversation_id}"), 404, _p_delete_conversation_unknown),
     (("POST", "/api/feedback"), 200, _p_feedback),
     (("POST", "/api/feedback"), 400, _p_feedback_unavailable),
     (("POST", "/api/feedback"), 413, _p_feedback_oversized),
@@ -1139,8 +1301,6 @@ def test_health_reports_a_sick_store_with_the_health_body(tmp_path: Path) -> Non
         ("GET", "/api/health"),
         ("GET", "/api/documents"),
         ("POST", "/api/documents"),
-        ("POST", "/api/documents/sample"),
-        ("GET", "/api/samples"),
         ("DELETE", "/api/documents"),
         ("POST", "/api/chat"),
         ("POST", "/api/chat/stream"),
