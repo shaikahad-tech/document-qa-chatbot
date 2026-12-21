@@ -39,7 +39,7 @@ jobs:
       - name: Retrieval quality gate (offline engine, pass rate >= 0.70)
         run: |
           python scripts/eval_rag.py \
-            --doc data/samples/relativity.txt \
+            --doc eval/documents/relativity.txt \
             --offline \
             --min-pass-rate 0.7 \
             --out eval/report.json
