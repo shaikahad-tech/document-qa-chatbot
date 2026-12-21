@@ -3,7 +3,7 @@
   "version": 1,
   "document": {
     "title": "Meridian Analytics Platform \u2014 Product Handbook",
-    "expected_filename": "data/samples/product_handbook.md"
+    "expected_filename": "eval/documents/product_handbook.md"
   },
   "notes": [
     "Reconstructed from section 4 of RAG_QA_eval_report.md; every answer_keyword and gold_section verified as a literal substring of the document."

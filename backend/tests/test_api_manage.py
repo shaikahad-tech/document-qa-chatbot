@@ -155,16 +155,6 @@ def test_uploads_survive_a_dead_ingest_worker(client) -> None:
     assert upload(client, "after.txt", TEXT * 2)["duplicate"] is False
 
 
-def test_a_sample_uploaded_by_hand_is_reported_as_ingested(client, tmp_settings) -> None:
-    """Loading it is a no-op (same bytes), so it used to be offered for ever."""
-    (tmp_settings.samples_dir / "pump.txt").write_bytes(TEXT)
-    assert client.get("/api/samples").json()["samples"][0]["ingested"] is False
-
-    upload(client, "my-copy.txt", TEXT)
-
-    assert client.get("/api/samples").json()["samples"][0]["ingested"] is True
-
-
 def test_the_frontend_is_revalidated_after_an_update(client) -> None:
     for path in ("/", "/static/app.js"):
         assert client.get(path).headers["cache-control"] == "no-cache", path
@@ -207,10 +197,12 @@ def test_the_original_file_is_only_ever_a_download(client, tmp_settings) -> None
     assert response.headers["x-content-type-options"] == "nosniff"
     assert response.headers["content-type"] == "application/octet-stream"
 
-    (tmp_settings.samples_dir / "s.txt").write_bytes(TEXT)
-    sample = client.post("/api/documents/sample", json={"name": "s"}).json()
-    assert sample["has_file"] is False
-    assert client.get(f"/api/documents/{sample['id']}/file").status_code == 404
+    # The CLI indexes a file in place, so that document has no stored blob.
+    in_place = tmp_settings.upload_dir.parent / "in-place.txt"
+    in_place.write_bytes(TEXT)
+    indexed = client.app.state.container.ingestor.ingest_file(in_place)
+    assert indexed["has_file"] is False
+    assert client.get(f"/api/documents/{indexed['id']}/file").status_code == 404
 
 
 def test_search_finds_passages_and_centres_the_snippet(client) -> None:

@@ -311,21 +311,6 @@ class ErrorResponse(BaseModel):
     code: str = "error"
 
 
-class SampleRequest(BaseModel):
-    name: str = Field(..., min_length=1, max_length=200, strict=True)
-
-
-class SampleInfo(BaseModel):
-    name: str
-    title: str
-    description: str = ""
-    ingested: bool = False
-
-
-class SamplesResponse(BaseModel):
-    samples: list[SampleInfo] = Field(default_factory=list)
-
-
 class DeletedResponse(BaseModel):
     deleted: bool = True
 

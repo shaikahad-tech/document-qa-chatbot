@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from app.rag.types import WORD_RE
+
+RELATIVITY = Path(__file__).resolve().parents[2] / "eval" / "documents" / "relativity.txt"
 
 HINDI = (
     "भारत की राजधानी नई दिल्ली है। ताजमहल आगरा में स्थित है और इसे शाहजहाँ ने बनवाया था। "
@@ -27,7 +31,7 @@ def test_a_hindi_document_is_searched_and_answered(client) -> None:
 
 def test_a_short_document_is_found_next_to_a_long_one(client) -> None:
     """Function words in the question used to rank any long book first."""
-    client.post("/api/documents/sample", json={"name": "relativity"})
+    client.app.state.container.ingestor.ingest_file(RELATIVITY)
     text = "Harvest begins on 12 September. The crew has 34 people. Rain moves the start by one week."
     small = client.post("/api/documents/text", json={"title": "Harvest plan", "text": text}).json()
     question = {"question": "When does the harvest begin and what if it rains?"}

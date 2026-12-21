@@ -14,7 +14,7 @@
  *   4. Theme, toasts, engine status
  *  4b. Settings: the Gemini key and which model answers
  *   5. Generated art (hero images, document covers)
- *   6. Documents: library, search, sidebar, adding, samples
+ *   6. Documents: library, search, sidebar, adding
  *   7. Scope: which documents a question is limited to
  *   8. Document reader
  *   9. Conversations: list, rename, delete, replay, export
@@ -38,7 +38,6 @@ const MAX_PINNED_DISTANCE_PX = 96; // how close to the bottom counts as "at bott
 const CHAT_FILTER_OVER = 8; // more chats than this get a filter field
 const SEARCH_DELAY_MS = 250;
 const SEARCH_LIMIT = 20;
-const DEMO_SAMPLE = "relativity"; // the bundled document "Load sample" prefers
 const REFUSAL_RE = /could not find that in the provided document/i;
 const DEFAULT_QUESTION = "What is this document about?";
 const THEME_KEY = "docuchat.palette";
@@ -255,7 +254,6 @@ const state = {
   /** @type {"loading"|"ready"|"error"} */ documentsStatus: "loading",
   documentsError: "",
   /** @type {Array<object>} */ conversations: [],
-  /** @type {Array<object>} */ samples: [],
   /** @type {Set<string>} */ scope: new Set(),
   /** @type {string|null} */ conversationId: null,
   /** Bumped whenever the thread shows something else; stale async work checks it. */
@@ -1127,7 +1125,7 @@ function drawHero() {
 }
 
 /* ==========================================================================
-   6. Documents: library, search, sidebar, adding, samples
+   6. Documents: library, search, sidebar, adding
    ========================================================================== */
 
 /** "PDF" from "report.pdf"; the MIME subtype when there is no extension. */
@@ -1214,7 +1212,6 @@ function renderLibrary() {
     : state.documents;
   const cards = shown.map(documentCard);
   if (!query) {
-    for (const sample of state.samples) if (!sample.ingested) cards.push(sampleCard(sample));
     cards.push(uploadCard(count === 0));
   }
   grid.hidden = Boolean(query) && !shown.length;
@@ -1295,21 +1292,6 @@ function renameDocument(doc, host, refocus) {
   host.replaceChildren(input);
   input.focus();
   input.select();
-}
-
-function sampleCard(sample) {
-  const card = el("li", "card card-sample");
-  card.dataset.key = `sample:${sample.name}`;
-  const cover = el("div", "cover");
-  const art = el("div", "cover-art");
-  art.appendChild(coverArt(`sample ${sample.name}`));
-  const overlay = el("div", "cover-overlay");
-  const load = buttonEl("btn quick-add", { text: "Load sample", label: `Load sample: ${sample.title}` });
-  load.addEventListener("click", () => loadSample(sample.name, load));
-  overlay.appendChild(load);
-  cover.append(art, overlay, el("span", "cover-badge is-on", "Sample"));
-  card.append(cover, el("h3", "card-title", sample.title || sample.name), el("p", "card-note", (sample.description || "Bundled with the app.").replace(/[*_`#]+/g, "")));
-  return card;
 }
 
 function uploadCard(isFirst) {
@@ -1433,7 +1415,6 @@ async function deleteDocument(doc) {
   renderDocuments();
   toast(`Deleted “${docName(doc)}”.`, "ok", 3500);
   dom.librarySearch.closest("section").querySelector(".cta").focus({ preventScroll: true });
-  refreshSamples(); // a deleted sample can be loaded again
 }
 
 /* ---------- adding a document ------------------------------------------- */
@@ -1618,42 +1599,6 @@ function initAdd() {
     dom.add.close();
     handleFiles(Array.from(event.dataTransfer.files));
   });
-}
-
-/* ---------- bundled samples --------------------------------------------- */
-
-const nextSample = () => {
-  const pending = state.samples.filter((sample) => !sample.ingested);
-  return pending.find((sample) => sample.name === DEMO_SAMPLE) || pending[0] || null;
-};
-
-async function refreshSamples() {
-  try {
-    const data = await apiJson(`${API}/samples`);
-    state.samples = Array.isArray(data.samples) ? data.samples : [];
-  } catch {
-    state.samples = []; // samples are optional
-  }
-  dom.footerSample.closest("li").hidden = !nextSample();
-  renderLibrary();
-  refreshEmptyState();
-}
-
-/** Ingest a bundled sample; the next one that is not loaded when unnamed. */
-async function loadSample(name = nextSample()?.name, button = null) {
-  if (!name) return;
-  if (button) button.disabled = true;
-  const dismiss = toast("Loading the sample", "info", 0);
-  try {
-    const doc = await postJson(`${API}/documents/sample`, { name }, { timeout: 60_000 });
-    await Promise.all([refreshDocuments(), refreshSamples()]);
-    toast(`Added “${docName(doc)}”.`, "ok", 4000);
-  } catch (err) {
-    if (button) button.disabled = false;
-    toast(errorText(err, "Could not load the sample."), "error");
-  } finally {
-    dismiss();
-  }
 }
 
 /* ==========================================================================
@@ -3143,8 +3088,7 @@ function refreshEmptyState() {
   if (state.opening || (dom.thread.firstElementChild && !existing)) return;
 
   const doc = state.documents.find((item) => state.scope.has(item.id)) || state.documents[0];
-  const sample = nextSample();
-  const key = doc ? `${doc.id} ${docName(doc)}` : `${state.documentsStatus} ${sample?.name}`;
+  const key = doc ? `${doc.id} ${docName(doc)}` : state.documentsStatus;
   if (existing?.dataset.key === key) return;
 
   const wrap = el("div", "empty");
@@ -3171,11 +3115,6 @@ function refreshEmptyState() {
     const upload = buttonEl("btn btn-solid", { icon: "plus", text: "Add" });
     upload.dataset.action = "add";
     actions.appendChild(upload);
-    if (sample) {
-      const load = buttonEl("btn btn-line", { text: "Load sample" });
-      load.addEventListener("click", () => loadSample(sample.name, load));
-      actions.appendChild(load);
-    }
     wrap.appendChild(actions);
   } else {
     wrap.append(el("h2", "", state.documentsStatus === "error" ? "Not connected" : "One moment"));
@@ -3455,7 +3394,7 @@ function onScroll() {
   });
 }
 
-const refreshAll = () => Promise.all([refreshHealth(), refreshDocuments(), refreshSamples(), refreshConversations()]);
+const refreshAll = () => Promise.all([refreshHealth(), refreshDocuments(), refreshConversations()]);
 
 /* ---------- keyboard shortcuts ------------------------------------------ */
 
@@ -3517,7 +3456,6 @@ function initPage() {
     if (!button) return;
     if (button.dataset.action === "add") openAdd();
     else if (button.dataset.action === "theme") toggleTheme();
-    else if (button.dataset.action === "sample") loadSample();
     else if (button.dataset.action === "settings") openSettings();
     else if (button.dataset.action === "keys" && !dom.keys.open) dom.keys.showModal();
   });

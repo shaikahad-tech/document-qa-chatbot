@@ -32,7 +32,7 @@ from app.rag.sentences import is_table_scaffolding, split_units
 from app.rag.types import RetrievedChunk
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-SAMPLES = REPO_ROOT / "data" / "samples"
+DOCUMENTS = REPO_ROOT / "eval" / "documents"
 
 HANDBOOK_PLANS = (
     "Meridian is sold in three plans: **Starter**, **Growth** and **Enterprise**. "
@@ -75,9 +75,9 @@ def _normalise(text: str) -> str:
 # 1. the splitter must not delete text
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("name", ["product_handbook.md", "relativity.txt"])
-def test_every_word_of_a_sample_document_survives_the_splitter(name: str) -> None:
+def test_every_word_of_an_evaluation_document_survives_the_splitter(name: str) -> None:
     """The old splitter dropped 27.4% of the corpus; not one word may go now."""
-    document = (SAMPLES / name).read_text(encoding="utf-8")
+    document = (DOCUMENTS / name).read_text(encoding="utf-8")
     covered: set[str] = set()
     for unit in split_units(document):
         covered.update(unit.split())

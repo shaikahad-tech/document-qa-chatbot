@@ -90,7 +90,6 @@ class Settings:
 
     db_path: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "docqa.sqlite3")
     upload_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "uploads")
-    samples_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "samples")
     max_upload_mb: int = 10
     max_chunks_per_document: int = 4000
     max_extracted_chars: int = 8_000_000
@@ -132,7 +131,6 @@ class Settings:
             log_level=_env_str("LOG_LEVEL", "INFO").upper(),
             db_path=_resolve(_env_str("DB_PATH", "data/docqa.sqlite3")),
             upload_dir=_resolve(_env_str("UPLOAD_DIR", "data/uploads")),
-            samples_dir=_resolve(_env_str("SAMPLES_DIR", "data/samples")),
             max_upload_mb=_env_int("MAX_UPLOAD_MB", 10),
             max_chunks_per_document=_env_int("MAX_CHUNKS_PER_DOCUMENT", 4000),
             max_extracted_chars=_env_int("MAX_EXTRACTED_CHARS", 8_000_000),
@@ -163,7 +161,7 @@ class Settings:
             raise ValueError(f"CHUNK_OVERLAP_WORDS must not be negative, got {self.chunk_overlap_words}")
 
     def ensure_dirs(self) -> None:
-        for directory in (self.db_path.parent, self.upload_dir, self.samples_dir):
+        for directory in (self.db_path.parent, self.upload_dir):
             directory.mkdir(parents=True, exist_ok=True)
 
 

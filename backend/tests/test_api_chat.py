@@ -39,7 +39,6 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
         offline_mode=True,
         db_path=tmp_path / "docqa.sqlite3",
         upload_dir=tmp_path / "uploads",
-        samples_dir=tmp_path / "samples",
         # Never the repository's own .env: these tests write this file.
         env_path=tmp_path / ".env",
         max_upload_mb=1,
@@ -794,7 +793,6 @@ def test_chat_accepts_well_typed_fields(tmp_path: Path) -> None:
     [
         ("/api/feedback", {"message_id": 5, "rating": "up"}),
         ("/api/feedback", {"message_id": "m", "rating": "up", "comment": 5}),
-        ("/api/documents/sample", {"name": 5}),
     ],
 )
 def test_other_request_models_are_strict_too(path: str, payload: dict, tmp_path: Path) -> None:
@@ -869,8 +867,6 @@ DOCUMENTED_STATUS_CODES: dict[tuple[str, str], set[int]] = {
     ("PUT", "/api/settings"): {200, 400, 403, 409},
     ("GET", "/api/documents"): {200},
     ("POST", "/api/documents"): {201, 400, 413, 415},
-    ("POST", "/api/documents/sample"): {200, 400, 404},
-    ("GET", "/api/samples"): {200},
     ("DELETE", "/api/documents/{document_id}"): {200, 404},
     ("POST", "/api/documents/text"): {201, 400, 413, 422},
     ("POST", "/api/documents/url"): {201, 400, 413, 422},
@@ -894,12 +890,6 @@ _OVERSIZED_JSON = {"question": "x" * (2 * 1024 * 1024)}
 
 def _boom(*_args, **_kwargs):
     raise RuntimeError("disk on fire")
-
-
-def _write_sample(settings: Settings) -> None:
-    (settings.samples_dir / "demo.md").write_text(
-        "# Demo\n\nA bundled sample used by the status-code walk.\n", encoding="utf-8"
-    )
 
 
 def _loopback(client: TestClient) -> TestClient:
@@ -961,23 +951,6 @@ def _p_upload_unsupported(client: TestClient, _settings: Settings):
     return client.post(
         "/api/documents", files={"file": ("a.exe", b"MZ", "application/octet-stream")}
     )
-
-
-def _p_sample_indexed(client: TestClient, settings: Settings):
-    _write_sample(settings)
-    return client.post("/api/documents/sample", json={"name": "demo"})
-
-
-def _p_sample_rejected(client: TestClient, _settings: Settings):
-    return client.post("/api/documents/sample", json={"name": "../escape"})
-
-
-def _p_sample_unknown(client: TestClient, _settings: Settings):
-    return client.post("/api/documents/sample", json={"name": "no-such-sample"})
-
-
-def _p_samples(client: TestClient, _settings: Settings):
-    return client.get("/api/samples")
 
 
 def _p_delete_document(client: TestClient, _settings: Settings):
@@ -1219,10 +1192,6 @@ STATUS_CODE_PROBES: list[tuple[tuple[str, str], int, object]] = [
     (("POST", "/api/documents"), 400, _p_upload_empty),
     (("POST", "/api/documents"), 413, _p_upload_too_large),
     (("POST", "/api/documents"), 415, _p_upload_unsupported),
-    (("POST", "/api/documents/sample"), 200, _p_sample_indexed),
-    (("POST", "/api/documents/sample"), 400, _p_sample_rejected),
-    (("POST", "/api/documents/sample"), 404, _p_sample_unknown),
-    (("GET", "/api/samples"), 200, _p_samples),
     (("DELETE", "/api/documents/{document_id}"), 200, _p_delete_document),
     (("DELETE", "/api/documents/{document_id}"), 404, _p_delete_unknown),
     (("POST", "/api/chat"), 200, _p_chat),
@@ -1332,8 +1301,6 @@ def test_health_reports_a_sick_store_with_the_health_body(tmp_path: Path) -> Non
         ("GET", "/api/health"),
         ("GET", "/api/documents"),
         ("POST", "/api/documents"),
-        ("POST", "/api/documents/sample"),
-        ("GET", "/api/samples"),
         ("DELETE", "/api/documents"),
         ("POST", "/api/chat"),
         ("POST", "/api/chat/stream"),

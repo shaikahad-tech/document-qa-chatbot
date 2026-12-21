@@ -90,8 +90,6 @@ from ..models import (
     Message,
     ModelOption,
     RetrievalDebug,
-    SampleRequest,
-    SamplesResponse,
     SearchResponse,
     SearchResult,
     SettingsResponse,
@@ -694,32 +692,6 @@ async def add_url(
     except IngestionError as exc:
         raise ApiError(400, str(exc)) from exc
     return await _ingest(container, page.data, page.filename, page.mime)
-
-
-@router.post(
-    "/documents/sample",
-    response_model=DocumentMeta,
-    summary="Ingest a bundled sample document",
-    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
-)
-async def ingest_sample(
-    payload: SampleRequest,
-    container: Container = Depends(get_container),
-) -> DocumentMeta:
-    try:
-        document = await run_in_threadpool(container.ingestor.ingest_sample, payload.name)
-        container.invalidate_health()
-    except IngestionError as exc:
-        unknown = str(exc).startswith("Unknown sample")
-        raise ApiError(404 if unknown else 400, str(exc)) from exc
-    return DocumentMeta.model_validate(document)
-
-
-@router.get("/samples", response_model=SamplesResponse, summary="List bundled samples")
-def list_samples(container: Container = Depends(get_container)) -> SamplesResponse:
-    return SamplesResponse.model_validate(
-        {"samples": container.ingestor.list_samples()}
-    )
 
 
 @router.patch(

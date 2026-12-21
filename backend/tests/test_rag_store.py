@@ -237,6 +237,21 @@ def test_keyword_search_ranks_by_overlap(tmp_path: Path) -> None:
     )
 
 
+def test_a_questions_function_words_do_not_outrank_its_subject(tmp_path: Path) -> None:
+    """A long text matching "when/does/the/and/what/if/it" everywhere used to win."""
+    store = _store(tmp_path)
+    filler = "when does the day end and what if it is late " * 12
+    _add(
+        store,
+        ["Harvest begins on 12 September.", filler, filler + "and so it goes"],
+        [_unit(1, 0), _unit(0, 1), _unit(0, 1)],
+    )
+
+    results = store.keyword_search("When does the harvest begin and what if it rains?", top_k=3)
+
+    assert "Harvest" in results[0].text, [r.text[:40] for r in results]
+
+
 def test_keyword_search_without_match_returns_empty(tmp_path: Path) -> None:
     store = _store(tmp_path)
     _add(store, ["alpha beta"], [_unit(1, 0)])

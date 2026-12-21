@@ -17,19 +17,19 @@ Two files do the work:
 
 ```bash
 # offline (no API key, deterministic: HashingEmbedder + ExtractiveGenerator)
-python scripts/eval_rag.py --doc data/samples/relativity.txt --offline
+python scripts/eval_rag.py --doc eval/documents/relativity.txt --offline
 
 # against Gemini (needs GEMINI_API_KEY in the environment)
-python scripts/eval_rag.py --doc data/samples/relativity.txt --k 5
+python scripts/eval_rag.py --doc eval/documents/relativity.txt --k 5
 
 # write the JSON report somewhere specific, and fail below a 0.8 pass rate
-python scripts/eval_rag.py --doc data/samples/relativity.txt --offline \
+python scripts/eval_rag.py --doc eval/documents/relativity.txt --offline \
     --out eval/rag_report.json --min-pass-rate 0.8
 ```
 
 | flag | default | meaning |
 | --- | --- | --- |
-| `--doc` | `data/samples/relativity.txt` | document to evaluate against |
+| `--doc` | `eval/documents/relativity.txt` | document to evaluate against |
 | `--golden` | `eval/golden_qa.json` | golden Q&A set |
 | `--k` | `5` | contexts retrieved per question |
 | `--out` | `eval/rag_report.json` | where the JSON report is written |
@@ -155,7 +155,7 @@ The source document is public domain and can be fetched with:
 
 ```bash
 curl -fsSL https://www.gutenberg.org/cache/epub/30155/pg30155.txt \
-  | sed 's/\r$//' > data/samples/relativity.txt
+  | sed 's/\r$//' > eval/documents/relativity.txt
 ```
 
 ---
@@ -182,8 +182,8 @@ ran them and moved between 3.9 and 4.2 ms across three runs of the same command.
 them to two significant figures.
 
 ```bash
-python scripts/eval_rag.py --doc data/samples/relativity.txt --offline --out eval/report.json
-python scripts/eval_rag.py --doc data/samples/product_handbook.md \
+python scripts/eval_rag.py --doc eval/documents/relativity.txt --offline --out eval/report.json
+python scripts/eval_rag.py --doc eval/documents/product_handbook.md \
        --golden eval/handbook_golden.json --offline --out eval/report_handbook.json
 ```
 

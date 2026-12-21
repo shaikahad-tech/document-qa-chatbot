@@ -19,15 +19,15 @@ run:             ## Run the server
 dev:             ## Run with auto-reload
 	$(PY) -m uvicorn backend.app.main:app --host 127.0.0.1 --port $(PORT) --reload
 
-test:            ## Run the test suite (382 tests, offline)
+test:            ## Run the test suite (offline)
 	$(PY) -m pytest
 
-eval:            ## Run the RAG evaluation against the sample book
-	$(PY) scripts/eval_rag.py --doc data/samples/relativity.txt --out eval/report.json
+eval:            ## Run the RAG evaluation against the evaluation document
+	$(PY) scripts/eval_rag.py --doc eval/documents/relativity.txt --out eval/report.json
 
-ingest:          ## Ingest the bundled samples into the local db
-	$(PY) scripts/ingest_cli.py data/samples/relativity.txt
-	$(PY) scripts/ingest_cli.py data/samples/product_handbook.md
+ingest:          ## Ingest the evaluation documents into the local db
+	$(PY) scripts/ingest_cli.py eval/documents/relativity.txt
+	$(PY) scripts/ingest_cli.py eval/documents/product_handbook.md
 	$(PY) scripts/ingest_cli.py --list
 
 lint:            ## Compile-check every module (CI lints with `ruff check backend scripts`)

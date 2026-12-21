@@ -6,12 +6,12 @@ you ingest here is exactly what the service will retrieve from later.
 
 Examples
 --------
-    python scripts/ingest_cli.py data/samples/relativity.txt
-    python scripts/ingest_cli.py data/samples/relativity.txt --title "Relativity" --offline
+    python scripts/ingest_cli.py eval/documents/relativity.txt
+    python scripts/ingest_cli.py eval/documents/relativity.txt --title "Relativity" --offline
     python scripts/ingest_cli.py --list
     python scripts/ingest_cli.py --list --offline
     python scripts/ingest_cli.py --delete 3f2a1c9b
-    python scripts/ingest_cli.py data/samples/relativity.txt --db /tmp/scratch.sqlite3 --offline
+    python scripts/ingest_cli.py eval/documents/relativity.txt --db /tmp/scratch.sqlite3 --offline
 """
 
 from __future__ import annotations

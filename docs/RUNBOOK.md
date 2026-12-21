@@ -15,7 +15,7 @@ python -m uvicorn backend.app.main:app --reload --port 8000
 ```
 
 Open <http://127.0.0.1:8000>. The sidebar shows a health chip: **Gemini live** or
-**offline fallback**. Click *Load sample document*, then ask something the document answers.
+**offline fallback**. Add a document with *Add*, then ask something it answers.
 
 ```bash
 make install   # same as above, plus .env
@@ -82,9 +82,8 @@ secrets.
 
 ```bash
 curl -s localhost:8000/api/health | jq
-curl -s localhost:8000/api/samples | jq '.samples[].name'
-curl -s -X POST localhost:8000/api/documents/sample \
-     -H 'content-type: application/json' -d '{"name":"relativity"}' | jq '.title, .chunk_count'
+curl -s -X POST localhost:8000/api/documents \
+     -F file=@eval/documents/relativity.txt | jq '.title, .chunk_count'
 curl -s -X POST localhost:8000/api/chat -H 'content-type: application/json' \
      -d '{"question":"What is the principle of equivalence?"}' | jq '.answer, .grounded'
 ```

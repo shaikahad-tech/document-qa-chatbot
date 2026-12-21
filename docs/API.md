@@ -124,7 +124,7 @@ types. `GET` carries no secret and is not restricted.
       "pages": 87,
       "chunk_count": 189,
       "created_at": "2026-12-21T09:14:02Z",
-      "source": "sample",
+      "source": "upload",
       "status": "ready",
       "duplicate": false,
       "has_file": false
@@ -134,9 +134,9 @@ types. `GET` carries no secret and is not restricted.
 }
 ```
 
-(The figures above are the bundled `relativity.txt`: 186,905 bytes, 87 pages, 189 chunks.)
+(The figures above are `eval/documents/relativity.txt`: 186,905 bytes, 87 pages, 189 chunks.)
 
-`source` is `upload` or `sample`. `status` is `ready` for anything indexed; `processing` and
+`source` is `upload` for everything the app indexes. `status` is `ready` for anything indexed; `processing` and
 `failed` exist in the schema but ingestion is synchronous, so a document is only listed once
 it is fully indexed.
 
@@ -161,7 +161,7 @@ Duplicates are detected by the SHA-256 of the bytes: re-uploading an identical f
 existing document record instead of indexing it twice.
 
 ```bash
-curl -s -X POST http://127.0.0.1:8000/api/documents -F file=@data/samples/relativity.txt
+curl -s -X POST http://127.0.0.1:8000/api/documents -F file=@eval/documents/relativity.txt
 ```
 
 CSV and XLSX rows are indexed with their column headers (`| Name: Asha | City: Pune |`), one page
@@ -202,7 +202,7 @@ title; answers already in a conversation keep the old one. `404` if the id is un
 
 The original upload, always as an attachment (`application/octet-stream`, `nosniff`). `404` when
 the id is unknown or no original was kept, which `has_file: false` on the document tells in
-advance (bundled samples have none).
+advance (a document indexed in place by the CLI has none).
 
 ## `GET /api/search`
 
@@ -214,43 +214,6 @@ best first. `q` is 1–200 characters, `document_ids` is optional and repeatable
 ```
 
 The snippet is centred on the match. Search is by whole word, Latin letters and digits only.
-
-## `POST /api/documents/sample`
-
-```json
-{ "name": "relativity" }
-```
-
-Indexes a bundled sample and returns the document object with status **200** (not 201 — only
-the upload endpoint creates a client-supplied resource).
-
-| Status | Meaning |
-|---|---|
-| 200 | Indexed; body is the document object |
-| 400 | The name is empty, contains a path separator, or the sample cannot be read |
-| 404 | No bundled sample has that name |
-
-## `GET /api/samples`
-
-```json
-{
-  "samples": [
-    {
-      "name": "product_handbook",
-      "title": "Meridian Analytics Platform — Product Handbook",
-      "description": "**Version 4.2 · Effective 1 March 2026 · Owner: Platform Product Group** This handbook is the single source of truth…",
-      "ingested": false
-    }
-  ]
-}
-```
-
-Samples are every file with a supported extension in `SAMPLES_DIR` (default `data/samples`).
-`title` and `description` are derived from the first page of the file, so they are only as good
-as the document's opening lines — `description` is raw text, Markdown emphasis and all, and a
-client should flatten it before display. Provenance and licence notes are not samples: they
-live in `data/SOURCES.md`, outside `SAMPLES_DIR`, so they are never offered for ingestion.
-`ingested` is also `true` when the same bytes were uploaded by hand.
 
 ## `DELETE /api/documents/{id}`
 
@@ -480,7 +443,7 @@ Non-2xx responses use FastAPI's shape plus a `code`:
 |---|---|---|
 | 400 | `bad_request` | Empty upload, missing filename, unreadable document, unreadable or non-public web address, blank question or text |
 | 403 | `forbidden` | `PUT /api/settings` from anywhere but the machine the server runs on |
-| 404 | `not_found` | Unknown document, conversation, sample, or feedback `message_id` |
+| 404 | `not_found` | Unknown document, conversation, or feedback `message_id` |
 | 413 | `payload_too_large` | Upload over `MAX_UPLOAD_MB`; a non-upload `/api/` body over 1 MB |
 | 415 | `unsupported_media_type` | Upload extension outside `.pdf .txt .md .markdown .html .htm .docx .csv .xlsx .pptx` |
 | 422 | `validation_error` | Schema violation: missing or oversized `question` (over 4000 characters), more than 50 `document_ids`, `top_k` out of range, bad `rating`, blank or over-long conversation title, `limit`/`offset` out of range |

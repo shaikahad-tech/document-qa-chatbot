@@ -1,4 +1,4 @@
-"""Overview, author, small-talk and suggestion behaviour, on the bundled samples."""
+"""Overview, author, small-talk and suggestion behaviour, on the evaluation documents."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from app.rag.sentences import is_heading, stem, strip_heading
 from app.rag.store import VectorStore
 from app.services.ingest import Ingestor
 
-SAMPLES = Path(__file__).resolve().parents[2] / "data" / "samples"
+DOCUMENTS = Path(__file__).resolve().parents[2] / "eval" / "documents"
 CV = (
     "JANE DOE\nBengaluru | jane@example.com\n\nSUMMARY\n"
     "AI engineer building retrieval systems for production\n\nEXPERIENCE\n"
@@ -29,10 +29,9 @@ CV = (
 
 @pytest.fixture
 def library(tmp_path: Path):
-    """``(pipeline, store, {filename: id})`` over both samples and a CV, default floor."""
+    """``(pipeline, store, {filename: id})`` over both evaluation documents and a CV, default floor."""
     settings = Settings(
         offline_mode=True, db_path=tmp_path / "t.sqlite3", upload_dir=tmp_path / "up",
-        samples_dir=SAMPLES,
     )
     settings.ensure_dirs()
     store = VectorStore(settings.db_path)
@@ -40,7 +39,7 @@ def library(tmp_path: Path):
     embedder = get_embedder(settings)
     ingestor = Ingestor(store, embedder, settings)
     for name in ("relativity.txt", "product_handbook.md"):
-        ingestor.ingest_sample(name)
+        ingestor.ingest_file(DOCUMENTS / name)
     ingestor.ingest_bytes(CV.encode(), "cv.txt")
     pipeline = RAGPipeline(
         Retriever(embedder, store, settings), ExtractiveGenerator(), store, settings
@@ -232,7 +231,7 @@ def test_a_greeting_does_not_change_the_question(library) -> None:
     assert greeted.answer == plain.answer != REFUSAL
 
 
-def test_a_follow_up_on_the_sample_book(library) -> None:
+def test_a_follow_up_on_the_book(library) -> None:
     pipeline, _store, _ids = library
     first = pipeline.answer("What is the speed of light?")
     limits = pipeline.answer("what about its limits?", conversation_id=first.conversation_id)

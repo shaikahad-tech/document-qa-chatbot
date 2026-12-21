@@ -8,7 +8,7 @@ without updating `docs/CONTRACTS.md` and the call sites.
 `llm_model`, `embed_model`, `embed_dim`, `embeddings`, `chunk_size_words`,
 `chunk_overlap_words`, `top_k`, `min_score`, `hybrid_search`,
 `rerank_enabled`, `context_token_budget`, `answer_cache_size`, `host`, `port`,
-`log_level`, `db_path: Path`, `upload_dir: Path`, `samples_dir: Path`,
+`log_level`, `db_path: Path`, `upload_dir: Path`,
 `max_upload_mb`, `max_chunks_per_document`, `max_extracted_chars`,
 `offline_mode`, `request_timeout`, `embed_batch_size`,
 `max_question_chars`; properties `gemini_enabled`, `max_upload_bytes`;
@@ -317,14 +317,10 @@ class Ingestor:
                     title: str | None = None) -> dict          # document dict
     def ingest_bytes(self, data: bytes, filename: str, mime: str | None = None,
                      source: str = "upload", title: str | None = None) -> dict
-    def ingest_sample(self, name: str) -> dict
-    def list_samples(self) -> list[dict]
 class IngestionError(ValueError)
 ```
 Duplicate detection by sha256 of file bytes; re-ingesting returns the existing
-document dict. Bundled samples are read from `SAMPLES_DIR` (default
-`data/samples`); licence/provenance notes live in `data/SOURCES.md`, which is
-outside that directory and therefore never listed as a sample.
+document dict.
 
 ## app/services/reindex.py
 ```python
@@ -346,8 +342,6 @@ Connects only to addresses it has checked to be public, on every redirect hop.
 | GET | /health | – | HealthResponse |
 | GET | /documents | – | DocumentList |
 | POST | /documents | multipart `file` | DocumentMeta (**201**) |
-| POST | /documents/sample | `{"name": "relativity"}` | DocumentMeta (**200**) |
-| GET | /samples | – | `{"samples": [{"name","title","description","ingested"}]}` |
 | DELETE | /documents/{id} | – | `{"deleted": true}` |
 | POST | /documents/text | `{"text", "title"?}` | DocumentMeta (**201**) |
 | POST | /documents/url | `{"url"}` | DocumentMeta (**201**) |
@@ -366,7 +360,7 @@ Connects only to addresses it has checked to be public, on every redirect hop.
 
 Status codes as returned today: empty upload, missing filename and blank
 question `400`, oversized upload `413`, unsupported extension `415
-unsupported_media_type`, unknown sample/document/conversation and unknown
+unsupported_media_type`, unknown document/conversation and unknown
 feedback message `404`, schema violation (missing or oversized `question`,
 more than 50 `document_ids`, `top_k` out of range, bad `rating`) `422`, pipeline
 failure and an unreachable store on `/health` `503`.

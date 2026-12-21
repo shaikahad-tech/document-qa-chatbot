@@ -48,6 +48,7 @@ from typing import Any
 
 import numpy as np
 
+from .sentences import STOPWORDS
 from .types import WORD_RE, Chunk, RetrievedChunk
 
 logger = logging.getLogger(__name__)
@@ -194,6 +195,10 @@ def _as_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+#: How much of its IDF a function word keeps in lexical search.
+STOPWORD_WEIGHT = 0.05
 
 
 def _tokenise(text: str) -> list[str]:
@@ -941,7 +946,11 @@ class VectorStore:
                 continue
             document_frequency = int(mask[postings[0]].sum())
             if document_frequency:
-                weights[term] = _idf(document_frequency, in_scope)
+                # A function word still breaks ties, but "when does the ... and
+                # what if it" must never outweigh the one word that matters:
+                # a long book matches them everywhere, a short note once.
+                weight = _idf(document_frequency, in_scope)
+                weights[term] = weight * STOPWORD_WEIGHT if term in STOPWORDS else weight
         if sum(weights.values()) <= 0:
             return corpus.version, []
 

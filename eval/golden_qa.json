@@ -6,7 +6,7 @@
     "author": "Albert Einstein",
     "translator": "Robert W. Lawson",
     "source": "Project Gutenberg eBook 30155 (public domain)",
-    "expected_filename": "data/samples/relativity.txt"
+    "expected_filename": "eval/documents/relativity.txt"
   },
   "notes": [
     "Every expected_answer and every answer_keyword is grounded in the Gutenberg text of ebook 30155.",

@@ -183,27 +183,13 @@ def derive_title(filename: str, pages: list[Page]) -> str:
     return _clip_label(pretty.title() or stem or filename)
 
 
-def describe(pages: list[Page]) -> str:
-    """One-line summary used by ``GET /api/samples``."""
-    for page in pages:
-        text = " ".join(page.text.split())
-        if text:
-            if len(text) > _MAX_DESCRIPTION:
-                return text[: _MAX_DESCRIPTION - 3].rstrip() + "..."
-            return text
-    return ""
-
-
 class Ingestor:
-    """Turns files, raw bytes and bundled samples into indexed documents."""
+    """Turns files and raw bytes into indexed documents."""
 
     def __init__(self, store: Any, embedder: Any, settings: Any) -> None:
         self.store = store
         self.embedder = embedder
         self.settings = settings
-        #: Sample previews are derived once per (path, mtime); parsing the
-        #: bundled book on every GET /api/samples would be wasteful.
-        self._sample_cache: dict[tuple[str, int], tuple[str, str]] = {}
         #: The store owns deletion of upload blobs, so it has to know which
         #: directory they are allowed to live in.
         self.store.upload_dir = Path(settings.upload_dir)
@@ -223,7 +209,7 @@ class Ingestor:
             raise IngestionError("The file could not be found on the server.")
         name = Path(filename or path.name).name
         self._check_extension(name)
-        # The sample and CLI paths go through here, so the upload cap has to be
+        # The CLI path goes through here too, so the upload cap has to be
         # applied here too: ``ingest_bytes`` alone left them unbounded. Checked
         # before the read, so an oversized file is never pulled into memory.
         try:
@@ -292,57 +278,6 @@ class Ingestor:
             # winner's row (and its file) are the ones that survive.
             self._discard(target)
         return document
-
-    def list_samples(self) -> list[dict[str, Any]]:
-        """Bundled samples as ``{name, title, description, ingested}``."""
-        directory = Path(self.settings.samples_dir)
-        if not directory.is_dir():
-            return []
-        allowed = supported_extensions()
-        ingested = self._ingested_names()
-        samples: list[dict[str, Any]] = []
-        for entry in sorted(directory.iterdir()):
-            if not entry.is_file() or entry.suffix.lower() not in allowed:
-                continue
-            title, description = self._preview(entry)
-            samples.append(
-                {
-                    "name": entry.stem,
-                    "title": title,
-                    "description": description,
-                    "ingested": entry.name in ingested or self._is_indexed(entry),
-                }
-            )
-        return samples
-
-    def ingest_sample(self, name: str) -> dict[str, Any]:
-        """Ingest a bundled sample by stem (e.g. ``"relativity"``)."""
-        requested = (name or "").strip()
-        if not requested or requested.startswith(".") or "/" in requested or "\\" in requested:
-            raise IngestionError("A valid sample name is required.")
-
-        directory = Path(self.settings.samples_dir)
-        allowed = supported_extensions()
-        match = next(
-            (
-                entry
-                for entry in sorted(directory.iterdir())
-                if entry.is_file()
-                and entry.suffix.lower() in allowed
-                and requested in (entry.stem, entry.name)
-            ),
-            None,
-        ) if directory.is_dir() else None
-        if match is None:
-            raise IngestionError(f"Unknown sample '{requested}'.")
-
-        return self.ingest_file(
-            match,
-            filename=match.name,
-            mime=_guess_mime(match.name, None),
-            source="sample",
-            title=self._preview(match)[0],
-        )
 
     def sweep_orphaned_uploads(
         self,
@@ -584,36 +519,3 @@ class Ingestor:
                 f"The file is too large ({size} bytes). "
                 f"The limit is {self.settings.max_upload_mb} MB."
             )
-
-    def _ingested_names(self) -> set[str]:
-        return {
-            str(document.get("filename"))
-            for document in self.store.list_documents()
-            if document.get("source") == "sample" and document.get("filename")
-        }
-
-    def _is_indexed(self, path: Path) -> bool:
-        """True when these bytes are indexed, whoever added them (dedupe is by content)."""
-        try:
-            sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-        except OSError:
-            return False
-        return self.store.get_document_by_sha256(sha256) is not None
-
-    def _preview(self, path: Path) -> tuple[str, str]:
-        """Cached ``(title, description)`` for a bundled sample."""
-        try:
-            key = (str(path), path.stat().st_mtime_ns)
-        except OSError:
-            key = (str(path), 0)
-        cached = self._sample_cache.get(key)
-        if cached is not None:
-            return cached
-        try:
-            pages = load_document(path, _guess_mime(path.name, None))
-        except (UnsupportedDocument, OSError, ValueError):
-            logger.warning("could not preview sample %s", path, exc_info=True)
-            pages = []
-        preview = (derive_title(path.name, pages), describe(pages))
-        self._sample_cache[key] = preview
-        return preview

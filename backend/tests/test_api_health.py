@@ -40,7 +40,6 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
         offline_mode=True,
         db_path=tmp_path / "docqa.sqlite3",
         upload_dir=tmp_path / "uploads",
-        samples_dir=tmp_path / "samples",
         max_upload_mb=1,
         chunk_size_words=60,
         chunk_overlap_words=10,
@@ -422,7 +421,6 @@ def test_create_app_does_not_touch_the_filesystem(tmp_path: Path) -> None:
         offline_mode=True,
         db_path=blocked / "db" / "docqa.sqlite3",
         upload_dir=blocked / "uploads",
-        samples_dir=blocked / "samples",
     )
 
     app = create_app(settings=settings)  # no disk writes, no exception

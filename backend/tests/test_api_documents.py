@@ -1,4 +1,4 @@
-"""HTTP-level tests for the document endpoints (upload, list, delete, samples).
+"""HTTP-level tests for the document endpoints (upload, list, delete).
 
 The app is built through ``create_app(settings=...)`` with ``offline_mode=True``
 and every path under ``tmp_path``, so the whole stack runs without network
@@ -37,7 +37,6 @@ def make_settings(tmp_path: Path, **overrides) -> Settings:
         offline_mode=True,
         db_path=tmp_path / "docqa.sqlite3",
         upload_dir=tmp_path / "uploads",
-        samples_dir=tmp_path / "samples",
         max_upload_mb=1,
         chunk_size_words=60,
         chunk_overlap_words=10,
@@ -251,63 +250,3 @@ def test_reupload_after_delete_creates_a_new_document(tmp_path: Path) -> None:
 
         assert second["id"] != first["id"]
         assert len(client.get("/api/documents").json()["documents"]) == 1
-
-
-# --------------------------------------------------------------------------- #
-# samples
-# --------------------------------------------------------------------------- #
-def _write_samples(settings: Settings) -> None:
-    settings.samples_dir.mkdir(parents=True, exist_ok=True)
-    (settings.samples_dir / "relativity.md").write_text(
-        "# Relativity\n\n" + PARAGRAPH, encoding="utf-8"
-    )
-    (settings.samples_dir / "product_handbook.txt").write_text(
-        "Product Handbook\n\n" + PARAGRAPH, encoding="utf-8"
-    )
-
-
-def test_list_samples(tmp_path: Path) -> None:
-    with client_for(tmp_path) as (client, settings):
-        _write_samples(settings)
-
-        response = client.get("/api/samples")
-
-        assert response.status_code == 200
-        samples = response.json()["samples"]
-        assert {sample["name"] for sample in samples} == {"relativity", "product_handbook"}
-        for sample in samples:
-            assert set(sample) == {"name", "title", "description", "ingested"}
-            assert sample["ingested"] is False
-
-
-def test_ingest_sample(tmp_path: Path) -> None:
-    with client_for(tmp_path) as (client, settings):
-        _write_samples(settings)
-
-        response = client.post("/api/documents/sample", json={"name": "relativity"})
-
-        assert response.status_code == 200, response.text
-        body = response.json()
-        assert body["source"] == "sample"
-        assert body["chunk_count"] >= 1
-
-        samples = {s["name"]: s for s in client.get("/api/samples").json()["samples"]}
-        assert samples["relativity"]["ingested"] is True
-
-
-def test_ingest_unknown_sample_is_404(tmp_path: Path) -> None:
-    with client_for(tmp_path) as (client, settings):
-        _write_samples(settings)
-
-        response = client.post("/api/documents/sample", json={"name": "nope"})
-
-        assert response.status_code == 404
-        assert "Traceback" not in response.text
-
-
-def test_ingest_sample_requires_a_name(tmp_path: Path) -> None:
-    with client_for(tmp_path) as (client, _settings):
-        response = client.post("/api/documents/sample", json={})
-
-        assert response.status_code == 422
-        assert response.json()["code"] == "validation_error"

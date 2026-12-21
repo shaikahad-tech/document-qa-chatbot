@@ -65,7 +65,6 @@ def make_settings(tmp_path: Path, **overrides: Any) -> Settings:
         gemini_api_key=None,
         db_path=tmp_path / "docqa.sqlite3",
         upload_dir=tmp_path / "uploads",
-        samples_dir=tmp_path / "samples",
         env_path=tmp_path / ".env",
         min_score=0.0,
         request_timeout=5.0,

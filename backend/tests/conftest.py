@@ -106,7 +106,6 @@ def tmp_settings(tmp_path: Path):
         offline_mode=True,
         db_path=tmp_path / "db" / "docqa.sqlite3",
         upload_dir=tmp_path / "uploads",
-        samples_dir=tmp_path / "samples",
         top_k=5,
         # The hashing embedder is deterministic but deliberately coarse; a
         # non-zero score floor would turn "no relevant chunk" into "refusal"

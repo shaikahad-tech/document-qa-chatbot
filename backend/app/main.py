@@ -240,8 +240,7 @@ def _ensure_directories(app_settings: Settings) -> None:
     except OSError as exc:
         raise RuntimeError(
             "cannot create the application data directories "
-            f"(DB_PATH={app_settings.db_path}, UPLOAD_DIR={app_settings.upload_dir}, "
-            f"SAMPLES_DIR={app_settings.samples_dir}): {exc}"
+            f"(DB_PATH={app_settings.db_path}, UPLOAD_DIR={app_settings.upload_dir}): {exc}"
         ) from exc
 
 
