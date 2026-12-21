@@ -20,7 +20,7 @@ Open <http://127.0.0.1:8000>. The sidebar shows a health chip: **Gemini live** o
 ```bash
 make install   # same as above, plus .env
 make run       # no --reload
-make test      # 589 tests, no network needed
+make test      # no network needed
 make eval      # offline retrieval-quality report (writes eval/report.json)
 ```
 
@@ -69,7 +69,7 @@ secrets.
 | Symptom | Cause | Fix |
 |---|---|---|
 | Health chip says *offline fallback* with a key set | key blank/whitespace, or `OFFLINE_MODE=true` | check `.env`, restart |
-| `415 Unsupported file type` | extension not in `.pdf .txt .md .markdown .html .htm .docx` | convert, or upload the text |
+| `415 Unsupported file type` | extension not in `.pdf .txt .md .markdown .html .htm .docx .csv .xlsx .pptx` | convert, or upload the text |
 | `413` | file over `MAX_UPLOAD_MB` (10) | raise the cap or split the file |
 | `400 … no extractable text` | scanned PDF with no text layer | OCR it first |
 | Every answer is the refusal sentence | nothing indexed, or nothing scored above `MIN_SCORE` | load a document; lower `MIN_SCORE` |

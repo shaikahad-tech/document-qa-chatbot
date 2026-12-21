@@ -25,11 +25,10 @@ from app.rag.generator import (
     ExtractiveGenerator,
     GeminiGenerator,
     _coverage,
-    _is_table_scaffolding,
-    _sentences,
 )
 from app.rag.guardrails import REFUSAL
 from app.rag.prompt import build_prompt
+from app.rag.sentences import is_table_scaffolding, split_units
 from app.rag.types import RetrievedChunk
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -80,7 +79,7 @@ def test_every_word_of_a_sample_document_survives_the_splitter(name: str) -> Non
     """The old splitter dropped 27.4% of the corpus; not one word may go now."""
     document = (SAMPLES / name).read_text(encoding="utf-8")
     covered: set[str] = set()
-    for unit in _sentences(document):
+    for unit in split_units(document):
         covered.update(unit.split())
 
     missing = sorted({word for word in document.split() if word not in covered})
@@ -88,21 +87,21 @@ def test_every_word_of_a_sample_document_survives_the_splitter(name: str) -> Non
 
 
 def test_table_rows_become_their_own_units() -> None:
-    units = _sentences(HANDBOOK_PLANS)
+    units = split_units(HANDBOOK_PLANS)
 
     assert "| Growth | 25 | 25 million events | 24 months | 8 business hours |" in units
     assert "| Enterprise | Unlimited | Custom (default 250 million) | 60 months | 1 hour, 24x7 |" in units
 
 
 def test_a_sentence_after_a_table_row_is_still_a_sentence() -> None:
-    units = _sentences(HANDBOOK_PLANS)
+    units = split_units(HANDBOOK_PLANS)
 
     assert "Overage is billed at INR 0.42 per thousand events on Starter, INR 0.31 per thousand on Growth, and is included up to the contractual ceiling on Enterprise." in units
 
 
 def test_bracketed_and_lowercase_openings_are_kept() -> None:
     """A fact starting with ``[Note]`` or mid-sentence must stay visible."""
-    units = _sentences(
+    units = split_units(
         "[Note] The equation E = mc2 has been thoroughly proved time and again. "
         "as we find from experience, the ratio of the gravitational to the inertial mass "
         "must likewise be the same for all bodies."
@@ -113,7 +112,7 @@ def test_bracketed_and_lowercase_openings_are_kept() -> None:
 
 
 def test_a_closing_bracket_after_a_full_stop_is_not_eaten() -> None:
-    units = _sentences("He arrived late (see point.) and left early.")
+    units = split_units("He arrived late (see point.) and left early.")
 
     assert any("point.)" in unit for unit in units)
 
@@ -349,14 +348,14 @@ def test_a_footnote_fragment_is_not_a_candidate_sentence() -> None:
     "carbon-14" and pushed coverage from 0.25 to exactly 0.50 - clearing the
     floor, so an out-of-scope question was answered confidently.
     """
-    from app.rag.generator import _has_words
+    from app.rag.sentences import has_words
 
-    assert _has_words("This applies also to everyday life.") is True
-    assert _has_words("[14] Cf.") is False
-    assert _has_words("p. 27") is False
+    assert has_words("This applies also to everyday life.") is True
+    assert has_words("[14] Cf.") is False
+    assert has_words("p. 27") is False
     # a markdown row has no 3+ letter word, so the caller must keep rows
     # separately rather than dropping them here
-    assert _has_words("| Starter | Growth | Enterprise |") is True
+    assert has_words("| Starter | Growth | Enterprise |") is True
 
 
 def test_an_out_of_scope_question_is_refused_even_when_a_word_coincides() -> None:
@@ -383,7 +382,7 @@ def test_one_long_sentence_is_truncated_to_the_word_budget() -> None:
     truncated afterwards, so an OCR'd page or a table flattened without
     sentence terminators produced a 30 KB "grounded" answer.
     """
-    big = " ".join(["light"] * 5000) + " propagates."
+    big = " ".join(["light propagates"] * 2500) + "."
     contexts = [_context(big)]
 
     answer = ExtractiveGenerator(max_words=180).generate("How is light propagated?", contexts)
@@ -405,8 +404,8 @@ def test_a_short_answer_is_not_marked_truncated() -> None:
 
 
 def test_the_truncation_happens_on_a_word_boundary() -> None:
-    big = " ".join(["light"] + [f"w{index}" for index in range(399)])
-    contexts = [_context(f"{big} propagates.")]
+    big = " ".join(["light propagated"] + [f"w{index}" for index in range(399)])
+    contexts = [_context(f"{big}.")]
 
     answer = ExtractiveGenerator(max_words=40).generate("How is light propagated?", contexts)
 
@@ -416,12 +415,12 @@ def test_the_truncation_happens_on_a_word_boundary() -> None:
     assert len(words) == 40
     assert words[0] == "light"
     # whole words only: the cut word is the 40th, marked, never a fragment
-    assert words[-1] == f"w38{TRUNCATION_MARKER}"
+    assert words[-1] == f"w37{TRUNCATION_MARKER}"
 
 
 def test_the_gemini_fallback_respects_the_word_budget() -> None:
     """The offline fallback is the same generator, so the budget applies there too."""
-    big = " ".join(["light"] * 5000) + " propagates."
+    big = " ".join(["light propagates"] * 2500) + "."
     generator = GeminiGenerator(api_key=None)
 
     answer = generator.generate("How is light propagated?", [_context(big)])
@@ -443,7 +442,7 @@ PIPE_FREE_TABLE = (
 
 
 def test_a_header_row_without_leading_pipes_is_not_an_answer() -> None:
-    """``_is_table_scaffolding`` only matched ``^\\|...\\|$``, so this header won."""
+    """``is_table_scaffolding`` only matched ``^\\|...\\|$``, so this header won."""
     generator = ExtractiveGenerator()
     contexts = [_context(PIPE_FREE_TABLE)]
 
@@ -470,14 +469,14 @@ def test_table_scaffolding_is_recognised_with_or_without_leading_pipes() -> None
     piped_rule = "| --- | --- |"
     header = "Plan | Seats included | Quota"
 
-    assert _is_table_scaffolding([rule], 0) is True
-    assert _is_table_scaffolding([piped_rule], 0) is True
-    assert _is_table_scaffolding([header, rule], 0) is True
-    assert _is_table_scaffolding([f"| {header} |", piped_rule], 0) is True
+    assert is_table_scaffolding([rule], 0) is True
+    assert is_table_scaffolding([piped_rule], 0) is True
+    assert is_table_scaffolding([header, rule], 0) is True
+    assert is_table_scaffolding([f"| {header} |", piped_rule], 0) is True
     # prose is not scaffolding, however many hyphens it has
-    assert _is_table_scaffolding([header], 0) is False
-    assert _is_table_scaffolding(["A well-known 24x7 phone line"], 0) is False
-    assert _is_table_scaffolding(["Seats included - see above"], 0) is False
+    assert is_table_scaffolding([header], 0) is False
+    assert is_table_scaffolding(["A well-known 24x7 phone line"], 0) is False
+    assert is_table_scaffolding(["Seats included - see above"], 0) is False
 
 
 # --------------------------------------------------------------------------- #

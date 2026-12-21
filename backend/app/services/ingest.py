@@ -21,6 +21,7 @@ from typing import Any
 
 from ..rag.chunker import chunk_pages
 from ..rag.loaders import SUPPORTED_EXTENSIONS, UnsupportedDocument, load_document
+from ..rag.store import VectorSpaceMismatch
 from ..rag.types import Page
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,9 @@ _MIME_BY_SUFFIX = {
     ".html": "text/html",
     ".htm": "text/html",
     ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ".csv": "text/csv",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
 }
 
 #: MIME types a client may legitimately send for a given suffix. A client value
@@ -47,6 +51,9 @@ _MIME_ALIASES = {
     ".html": {"text/html", "application/xhtml+xml"},
     ".htm": {"text/html", "application/xhtml+xml"},
     ".docx": {"application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+    ".csv": {"text/csv"},
+    ".xlsx": {"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+    ".pptx": {"application/vnd.openxmlformats-officedocument.presentationml.presentation"},
 }
 
 #: Uploads younger than this are assumed to belong to an ingest still in flight.
@@ -157,8 +164,11 @@ def derive_title(filename: str, pages: list[Page]) -> str:
     A heading wins because the loaders attach the document's H1 (or, failing
     that, its first section heading) to the first page. Otherwise the first
     line that is not front matter wins: books and reports start with "cover",
-    "contents" or a page number, and the title is the next line down.
+    "contents" or a page number, and the title is the next line down. A table
+    has neither ("Sheet1" and a row of values), so its file name is the title.
     """
+    if Path(filename).suffix.lower() in {".csv", ".xlsx"}:
+        pages = []
     for page in pages:
         if page.heading and page.heading.strip():
             return _clip_label(page.heading.strip())
@@ -237,6 +247,7 @@ class Ingestor:
         filename: str,
         mime: str | None = None,
         source: str = "upload",
+        title: str | None = None,
     ) -> dict[str, Any]:
         """Persist raw upload bytes under ``settings.upload_dir`` and ingest them."""
         name = Path(filename or "").name
@@ -269,7 +280,7 @@ class Ingestor:
         try:
             document, created = self._ingest(
                 data=data, path=target, filename=name, mime=document_mime,
-                source=source, title=None, stored_path=target,
+                source=source, title=title, stored_path=target,
             )
         except BaseException:
             # Parse, chunk, embed or insert failed: the bytes on disk are an
@@ -299,7 +310,7 @@ class Ingestor:
                     "name": entry.stem,
                     "title": title,
                     "description": description,
-                    "ingested": entry.name in ingested,
+                    "ingested": entry.name in ingested or self._is_indexed(entry),
                 }
             )
         return samples
@@ -363,7 +374,7 @@ class Ingestor:
         removed = 0
         for entry in sorted(directory.iterdir()):
             try:
-                if entry.is_symlink() or not entry.is_file():
+                if entry.name.startswith(".") or entry.is_symlink() or not entry.is_file():
                     continue
                 if entry.resolve() in referenced:
                     continue
@@ -480,7 +491,15 @@ class Ingestor:
             "stored_path": str(stored_path) if stored_path is not None else None,
         }
         try:
-            document_id = self.store.add_document(meta, chunks, vectors)
+            document_id = self.store.add_document(
+                meta, chunks, vectors, space=getattr(self.embedder, "space", None)
+            )
+        except VectorSpaceMismatch as exc:
+            logger.error("could not index %s: %s", filename, exc)
+            raise IngestionError(
+                "The document could not be indexed: the search index was built with a different "
+                "embedding model. Restart the app to rebuild it."
+            ) from exc
         except sqlite3.IntegrityError:
             # Another thread inserted the same sha256 between our lookup and our
             # insert: the partial unique index caught it, so this upload is a
@@ -572,6 +591,14 @@ class Ingestor:
             for document in self.store.list_documents()
             if document.get("source") == "sample" and document.get("filename")
         }
+
+    def _is_indexed(self, path: Path) -> bool:
+        """True when these bytes are indexed, whoever added them (dedupe is by content)."""
+        try:
+            sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return False
+        return self.store.get_document_by_sha256(sha256) is not None
 
     def _preview(self, path: Path) -> tuple[str, str]:
         """Cached ``(title, description)`` for a bundled sample."""

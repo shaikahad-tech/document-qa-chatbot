@@ -75,7 +75,7 @@ def test_health_reports_ok(tmp_path: Path) -> None:
         assert body["documents"] == 0
         assert body["chunks"] == 0
         assert body["gemini_enabled"] is False  # offline mode, no key
-        assert body["llm_model"] == settings.llm_model
+        assert body["llm_model"] == "extractive"  # the engine that answers, offline
         assert body["embed_model"] == settings.embed_model
         assert body["embedder"]
 

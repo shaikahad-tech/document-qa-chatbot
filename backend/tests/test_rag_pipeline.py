@@ -18,10 +18,10 @@ from app.config import Settings
 from app.rag import generator as generator_module
 from app.rag.generator import ExtractiveGenerator, GeminiGenerator
 from app.rag.guardrails import REFUSAL, enforce, strip_invalid_citations
-from app.rag.pipeline import RAGPipeline
+from app.rag.pipeline import MAX_WHOLE_CHUNKS, RAGPipeline, citation_payloads
 from app.rag.prompt import SYSTEM_PROMPT, build_prompt, format_contexts
 from app.rag.store import VectorStore
-from app.rag.types import AnswerResult, GeneratedAnswer, RetrievedChunk, Usage
+from app.rag.types import AnswerResult, Chunk, GeneratedAnswer, RetrievedChunk, Usage
 
 QUESTION = "What does special relativity say about the speed of light?"
 
@@ -107,7 +107,7 @@ class FakeGenerator:
             model=self.model,
         )
 
-    def generate(self, question: str, contexts: list[RetrievedChunk]) -> GeneratedAnswer:
+    def generate(self, question: str, contexts: list[RetrievedChunk], **_options) -> GeneratedAnswer:
         if self.explode:
             raise RuntimeError("provider exploded")
         return GeneratedAnswer(
@@ -117,7 +117,7 @@ class FakeGenerator:
             degraded=self.degraded,
         )
 
-    def stream(self, question: str, contexts: list[RetrievedChunk]) -> Iterator[str]:
+    def stream(self, question: str, contexts: list[RetrievedChunk], **_options) -> Iterator[str]:
         if self.explode:
             raise RuntimeError("provider exploded")
         words = self.text.split(" ")
@@ -673,7 +673,7 @@ def test_gemini_generator_falls_back_on_provider_error(
     )
     answer = generator.generate("speed of light", [_context()])
 
-    assert len(attempts) == 3  # retried, then degraded
+    assert len(attempts) == 2  # retried, then degraded
     assert answer.degraded is True
     assert generator.degraded is True
     assert "[1]" in answer.text
@@ -743,7 +743,7 @@ def test_concurrent_answers_keep_their_own_ids_and_debug(tmp_path: Path) -> None
             return list(per_question[question])
 
     class SlowGenerator(FakeGenerator):
-        def generate(self, question: str, contexts: list[RetrievedChunk]) -> GeneratedAnswer:
+        def generate(self, question: str, contexts: list[RetrievedChunk], **_options) -> GeneratedAnswer:
             # Widen the window in which the old shared attributes were read.
             time.sleep(0.05)
             return super().generate(question, contexts)
@@ -820,7 +820,7 @@ def test_persist_failure_propagates_instead_of_reporting_success(tmp_path: Path)
     def boom(*args: object, **kwargs: object) -> str:
         raise RuntimeError("disk full")
 
-    store.add_message = boom  # type: ignore[method-assign]
+    store.add_turn = boom  # type: ignore[method-assign]
 
     with pytest.raises(RuntimeError, match="disk full"):
         pipeline.answer(QUESTION)
@@ -868,3 +868,124 @@ def test_build_prompt_includes_question_and_context() -> None:
     assert "How fast is light?" in prompt
     assert "[1] (Relativity, p. 12" in prompt
     assert REFUSAL in prompt
+
+
+# --------------------------------------------------------------------------- #
+# the whole corpus, when it fits
+# --------------------------------------------------------------------------- #
+MENU_TEXT = (
+    "THE LAUNCH MENU Open Tuesday to Sunday, 12:00 to 15:00. Closed Mondays. "
+    "Slow-roast lamb shoulder, salsa verde 28. Burnt basque cheesecake 9."
+)
+
+
+def _stock(store: VectorStore, title: str, texts: list[str]) -> str:
+    """Index ``texts`` as one document, with vectors nothing will ever read."""
+    chunks = [Chunk(text=text, ordinal=index) for index, text in enumerate(texts)]
+    return store.add_document(
+        {"filename": f"{title}.txt", "title": title, "sha256": title},
+        chunks,
+        [[1.0, 0.0, 0.0, 0.0] for _ in chunks],
+    )
+
+
+def test_a_document_that_fits_the_budget_is_sent_whole(tmp_path: Path) -> None:
+    """The owner's bug: one chunk, below the floor, must still reach the model.
+
+    The retriever is asked nothing at all -- there is no similarity to compute
+    when every passage in scope is going to be sent.
+    """
+    generator = FakeGenerator("The lamb is 28 [1].")
+    pipeline, store, retriever = _pipeline(tmp_path, generator, [])
+    document_id = _stock(store, "THE LAUNCH MENU", [MENU_TEXT])
+
+    result = pipeline.answer("how much is the lamb", document_ids=[document_id], persist=False)
+
+    assert result.refused is False
+    assert result.grounded is True
+    assert result.answer == "The lamb is 28 [1]."
+    assert retriever.calls == 0
+    assert result.retrieval_debug["strategy"] == "whole"
+    assert [context.text for context in result.contexts] == [MENU_TEXT]
+
+
+def test_the_whole_corpus_path_cites_and_scores_honestly(tmp_path: Path) -> None:
+    """Citations work, and every context says it was sent in full."""
+    pipeline, store, _ = _pipeline(tmp_path, FakeGenerator("Both [1] and [2]."), [])
+    document_id = _stock(store, "THE LAUNCH MENU", ["Open Tuesdays.", "Lamb 28."])
+
+    result = pipeline.answer("what is served", document_ids=[document_id], persist=False)
+
+    citations = citation_payloads(result.contexts, result.answer)
+    assert [citation["index"] for citation in citations] == [1, 2]
+    assert [citation["snippet"] for citation in citations] == ["Open Tuesdays.", "Lamb 28."]
+    # Nothing was compared to the question, so the score is not a cosine: it
+    # says the whole document is present, which is what the reader is owed.
+    assert [context.score for context in result.contexts] == [1.0, 1.0]
+    assert result.retrieval_debug["scores"] == [1.0, 1.0]
+
+
+def test_chunks_in_document_order_across_the_documents_in_scope(tmp_path: Path) -> None:
+    pipeline, store, _ = _pipeline(tmp_path, FakeGenerator("Both [1] and [3]."), [])
+    first = _stock(store, "Menu", ["Menu line one.", "Menu line two."])
+    second = _stock(store, "Hours", ["We open at noon."])
+
+    result = pipeline.answer("what is this place like", persist=False)
+
+    assert {context.document_id for context in result.contexts} == {first, second}
+    ordinals = [(context.document_id, context.ordinal) for context in result.contexts]
+    for document_id in (first, second):
+        same = [ordinal for owner, ordinal in ordinals if owner == document_id]
+        assert same == sorted(same), "a document's chunks must stay in reading order"
+
+
+def test_a_corpus_that_does_not_fit_is_retrieved(tmp_path: Path) -> None:
+    """Too many chunks to load: the similarity floor is worth paying for again."""
+    pipeline, store, retriever = _pipeline(
+        tmp_path, FakeGenerator("From retrieval [1]."), [_context()]
+    )
+    _stock(store, "Long book", [f"Passage number {index}." for index in range(MAX_WHOLE_CHUNKS + 1)])
+
+    result = pipeline.answer(QUESTION, persist=False)
+
+    assert retriever.calls == 1
+    assert result.retrieval_debug["strategy"] != "whole"
+
+
+def test_a_corpus_over_the_token_budget_is_retrieved(tmp_path: Path) -> None:
+    """Few chunks, but long ones: counted from the text, not from the count."""
+    pipeline, store, retriever = _pipeline(
+        tmp_path, FakeGenerator("From retrieval [1]."), [_context()], context_token_budget=40
+    )
+    _stock(store, "Long chapters", ["word " * 400, "word " * 400])
+
+    pipeline.answer(QUESTION, persist=False)
+
+    assert retriever.calls == 1
+
+
+def test_the_whole_corpus_path_streams_too(tmp_path: Path) -> None:
+    """``answer`` and ``stream_answer`` must not disagree about the contexts."""
+    pipeline, store, _ = _pipeline(tmp_path, FakeGenerator("The lamb is 28 [1]."), [])
+    document_id = _stock(store, "THE LAUNCH MENU", [MENU_TEXT])
+
+    events = list(pipeline.stream_answer("how much is the lamb", document_ids=[document_id]))
+
+    assert [citation["snippet"] for citation in events[0]["citations"]] == [MENU_TEXT]
+    done = events[-1]
+    assert done["refused"] is False
+    assert done["grounded"] is True
+    assert done["answer"] == "The lamb is 28 [1]."
+
+
+def test_the_whole_corpus_still_refuses_what_it_does_not_say(tmp_path: Path) -> None:
+    """Sending everything is not the same as answering everything."""
+    pipeline, store, _ = _pipeline(tmp_path, FakeGenerator(REFUSAL), [])
+    document_id = _stock(store, "THE LAUNCH MENU", [MENU_TEXT])
+
+    result = pipeline.answer(
+        "What is the capital of France?", document_ids=[document_id], persist=False
+    )
+
+    assert result.refused is True
+    assert result.grounded is False

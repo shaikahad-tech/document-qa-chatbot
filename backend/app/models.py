@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 API_VERSION = "1.0.0"
 
@@ -42,11 +42,72 @@ class DocumentMeta(BaseModel):
     #: True when the bytes matched an already-indexed document and nothing new
     #: was written. The record returned is the existing one.
     duplicate: bool = False
+    #: True when ``GET /api/documents/{id}/file`` can serve the original.
+    has_file: bool = False
+
+
+#: A title a person typed: the length limits apply after stripping.
+Title = Annotated[
+    str, StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=120)
+]
+
+
+class DocumentRename(BaseModel):
+    title: Title
+
+
+class TextRequest(BaseModel):
+    """Pasted text. The cap only validates the string; the body limit bites first."""
+
+    text: str = Field(..., max_length=1024 * 1024, strict=True)
+    title: str | None = Field(default=None, max_length=120, strict=True)
+
+
+class UrlRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2000, strict=True)
+
+
+class SearchResult(BaseModel):
+    chunk_id: str
+    document_id: str
+    document_title: str
+    page: int | None = None
+    heading: str | None = None
+    snippet: str
+
+
+class SearchResponse(BaseModel):
+    results: list[SearchResult] = Field(default_factory=list)
 
 
 class DocumentList(BaseModel):
     documents: list[DocumentMeta]
     total_chunks: int = 0
+
+
+class DocumentChunk(BaseModel):
+    """One passage of a document, as stored."""
+
+    id: str
+    ordinal: int
+    page: int | None = None
+    heading: str | None = None
+    text: str
+
+
+class DocumentChunks(BaseModel):
+    """One page of a document's passages."""
+
+    document: DocumentMeta
+    chunks: list[DocumentChunk]
+    total: int
+    offset: int
+    limit: int
+    has_more: bool
+
+
+class SuggestionsResponse(BaseModel):
+    suggestions: list[str] = Field(default_factory=list)
 
 
 class Citation(BaseModel):
@@ -159,6 +220,10 @@ class ConversationSummary(BaseModel):
     message_count: int = 0
 
 
+class ConversationRename(BaseModel):
+    title: Title
+
+
 class FeedbackRequest(BaseModel):
     """Thumbs up/down on one answer (strict, for the same reason as ChatRequest)."""
 
@@ -181,6 +246,64 @@ class HealthResponse(BaseModel):
     documents: int = 0
     chunks: int = 0
     db: str = "ok"
+    #: Upload types this server accepts, dot prefixed.
+    extensions: list[str] = Field(default_factory=list)
+    #: Gemini is on but its last call failed: answers are quoted passages for now.
+    generator_degraded: bool = False
+    #: Why questions may find nothing: the index does not fit the embedder.
+    index_error: str = ""
+
+
+#: Which index searches the library. Mirrors ``Settings.embeddings``.
+EmbeddingsBackend = Literal["local", "gemini"]
+
+
+class ModelOption(BaseModel):
+    """One model the configured key may use."""
+
+    name: str
+    #: True when ``LLM_MODEL`` names it, so a client can tick it.
+    selected: bool = False
+
+
+class SettingsResponse(BaseModel):
+    """The owner-editable settings.
+
+    There is deliberately no field for the API key itself: the key is write
+    only. ``gemini_key_hint`` is its last five characters, which is enough to
+    tell two keys apart and not enough to use one.
+    """
+
+    gemini_key_set: bool = False
+    gemini_key_hint: str = ""
+    offline_mode: bool = False
+    llm_model: str = ""
+    embeddings: EmbeddingsBackend = "local"
+    #: What the key can actually use, cached for about ten minutes; ``[]`` when
+    #: there is no key, the app is offline, or Google could not be asked.
+    models: list[ModelOption] = Field(default_factory=list)
+    #: False when ``.env`` cannot be replaced: a change would not survive a restart.
+    writable: bool = True
+    #: Always false. Every change here takes effect immediately.
+    needs_restart: bool = False
+
+
+class SettingsUpdate(BaseModel):
+    """A settings change. Every field is optional; omitted means "leave it".
+
+    ``extra="forbid"`` so a misspelled field is a 422 rather than a silent
+    no-op, and strict types for the same reason as :class:`ChatRequest`. The
+    key is capped at 400 characters: a real one is ~40, and a megabyte of
+    "key" has no business reaching the provider check.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    #: A new key, or ``""`` to clear it and run fully offline.
+    gemini_api_key: str | None = Field(default=None, max_length=400, strict=True)
+    offline_mode: bool | None = Field(default=None, strict=True)
+    llm_model: str | None = Field(default=None, max_length=400, strict=True)
+    embeddings: EmbeddingsBackend | None = Field(default=None)
 
 
 class ErrorResponse(BaseModel):

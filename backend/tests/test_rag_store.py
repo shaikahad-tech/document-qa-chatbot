@@ -23,6 +23,7 @@ DOC_KEYS = {
     "chunk_count",
     "created_at",
     "source",
+    "has_file",
     "status",
 }
 

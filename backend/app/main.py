@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -77,6 +77,15 @@ MISSING_INDEX_HTML = """<!doctype html>
   </body>
 </html>
 """
+
+
+class _RevalidatedStaticFiles(StaticFiles):
+    """Static files the browser must revalidate (a cheap 304), so an update shows up."""
+
+    def file_response(self, *args: Any, **kwargs: Any) -> Response:
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 class _BodyTooLarge(Exception):
@@ -168,10 +177,16 @@ class RequestContextMiddleware:
 
         if path.startswith("/api/"):
             limited_receive = effective_receive
+            body_done = False
 
             async def timed_receive() -> dict:
-                async with asyncio.timeout(BODY_READ_TIMEOUT_SECONDS):
-                    return await limited_receive()
+                nonlocal body_done
+                # Once the body is in, a receive only waits for the client to
+                # hang up: timing that cut off every answer slower than this.
+                async with asyncio.timeout(None if body_done else BODY_READ_TIMEOUT_SECONDS):
+                    message = await limited_receive()
+                body_done = not message.get("more_body")
+                return message
 
             effective_receive = timed_receive
 
@@ -325,6 +340,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = cfg
     app.state.container = None
+    # The HTTP client ``PUT /api/settings`` checks an API key with. ``None``
+    # means "build one per check"; the test suite puts a client on a stub
+    # transport here so no test can reach Google by accident.
+    app.state.gemini_http_client = None
 
     app.add_middleware(RequestContextMiddleware)
     app.add_middleware(
@@ -377,7 +396,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # -- static assets + SPA entrypoint ------------------------------------- #
     frontend_dir = Path(FRONTEND_DIR)
     if frontend_dir.is_dir():
-        app.mount("/static", StaticFiles(directory=str(frontend_dir)), name="static")
+        app.mount("/static", _RevalidatedStaticFiles(directory=str(frontend_dir)), name="static")
     else:
         logger.warning("frontend directory not found at %s", frontend_dir)
 
@@ -385,7 +404,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def index():
         index_file = Path(FRONTEND_DIR) / "index.html"
         if index_file.is_file():
-            return FileResponse(index_file, media_type="text/html")
+            return FileResponse(
+                index_file, media_type="text/html", headers={"Cache-Control": "no-cache"}
+            )
         return HTMLResponse(MISSING_INDEX_HTML, status_code=503)
 
     return app

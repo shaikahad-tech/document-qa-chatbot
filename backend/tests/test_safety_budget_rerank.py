@@ -320,14 +320,14 @@ class _CountingGenerator:
     def __init__(self) -> None:
         self.calls = 0
 
-    def generate(self, question, contexts):
+    def generate(self, question, contexts, **_options):
         from app.rag.types import GeneratedAnswer
 
         self.calls += 1
         return GeneratedAnswer(text="The speed of light is constant [1].", model=self.model)
 
-    def stream(self, question, contexts):
-        yield self.generate(question, contexts).text
+    def stream(self, question, contexts, **_options):
+        yield self.generate(question, contexts, **_options).text
 
 
 def _pipeline_with(store, tmp_settings, generator, contexts):

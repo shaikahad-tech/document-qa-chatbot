@@ -12,6 +12,9 @@
 ```
 HTTP      backend/app/main.py, backend/app/api/routes.py
 Domain    backend/app/rag/pipeline.py            (orchestration)
+          backend/app/rag/intent.py              (small talk, follow-ups)
+          backend/app/rag/overview.py            (summaries, authors, suggested questions)
+          backend/app/rag/sentences.py           (sentence splitting, headings, word forms)
           backend/app/rag/retriever.py           (candidate selection: dense + lexical)
           backend/app/rag/rerank.py              (second stage: query-term coverage)
           backend/app/rag/generator.py           (answer synthesis)
@@ -51,6 +54,22 @@ Design points:
 - **Batched embeddings.** `GeminiEmbedder` sends one `batchEmbedContents` request per
   `EMBED_BATCH_SIZE` (default 32) texts and retries a transient failure (429/5xx, or a
   transport error) up to `MAX_ATTEMPTS = 3` times with exponential backoff (0.5 s, 1 s, 2 s).
+
+## What kind of question
+
+`pipeline._plan` runs first, for `/chat` and `/chat/stream` alike:
+
+- **Small talk** (the whole message is a greeting, thanks or "what can you do") gets a fixed
+  reply with no citations.
+- **Overview** ("summarise", "what is this about", "who wrote this") cannot be answered by
+  similarity, because no passage resembles the question. `overview.select_contexts` takes the
+  opening of each document plus the most typical chunk of each equal stretch of it, skipping
+  contents pages and licence text. A question naming a title or filename covers that document
+  only. Offline, `compose_summary` picks 4 to 6 central sentences.
+- **Follow-up** ("explain that more", "what about its limits?") is searched together with the
+  earlier question it leans on. The last six messages go to Gemini as neutralised data, and
+  into the cache key.
+- Anything else goes straight to retrieval.
 
 ## Retrieval path
 
@@ -134,9 +153,10 @@ untrusted input:
 
 | Failure | Behaviour |
 |---|---|
+| `EMBEDDINGS=local` (default) with a key | `HashingEmbedder` searches, Gemini writes; a spent embedding quota cannot block indexing |
 | No API key / `OFFLINE_MODE` | `HashingEmbedder` + `ExtractiveGenerator`; `gemini_enabled=false` on `/api/health` |
 | Gemini embedding error | `FallbackEmbedder` logs and switches to hashing vectors for that batch |
-| Gemini generation error / timeout | Up to `MAX_ATTEMPTS = 3` attempts with exponential backoff (0.5 s, 1 s), then an extractive answer with `degraded=true` |
+| Gemini generation error / timeout | The next model in `LLM_MODEL` joins at once on an error, or after 1.2 s of silence; the first to produce text wins. Nothing within 7 s: an extractive answer with `degraded=true` |
 | Empty index | Immediate refusal, no model call |
 | Client disconnects mid-stream | The stream generator is closed; nothing is persisted, because `_persist` runs after the last token |
 | Store write fails | The exception propagates out of `pipeline._persist` and `routes._chat` maps it to `503 service_unavailable`; a turn that was never written is never reported as a success |
@@ -215,13 +235,12 @@ whatever the server has stored.
 | End-to-end | Upload → index → ask → citations, including the unanswerable case |
 | Quality | `scripts/eval_rag.py` over a 15-question golden set (hit-rate@k, MRR, refusal accuracy) |
 
-`python -m pytest` runs **589 tests**, all offline. No test requires a network connection or an
+`python -m pytest` runs the whole suite offline. No test requires a network connection or an
 API key. The `live` marker runs real-API smoke tests only when `GEMINI_API_KEY` is present.
 
 ## What I would do next
 
 - Cross-encoder re-ranking of the top 20 candidates — the coverage re-ranker in `rerank.py` is a
   cheap stand-in, not a substitute.
-- Query rewriting for conversational follow-ups ("what about the second one?").
 - pgvector/Qdrant backend behind the existing `VectorStore` interface for >100k chunks.
 - Per-user document scoping and auth, if this became multi-tenant.

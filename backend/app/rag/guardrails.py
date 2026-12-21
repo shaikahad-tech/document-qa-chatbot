@@ -135,6 +135,11 @@ def strip_invalid_citations(answer: str, n_contexts: int) -> tuple[str, list[str
     return cleaned, notes
 
 
+#: "$c$": models write maths this way whatever the prompt says. A price starts
+#: with a digit, so "$5 and $10" is left alone.
+_MATH_RE = re.compile(r"\$([A-Za-z\\](?:[^$\n]{0,60}[^$\s])?)\$(?!\w)")
+
+
 def enforce(
     answer: str,
     contexts: list[RetrievedChunk],
@@ -158,7 +163,7 @@ def enforce(
 
     cleaned, citation_notes = strip_invalid_citations(raw, n_contexts)
     notes.extend(citation_notes)
-    cleaned = cleaned.strip()
+    cleaned = _MATH_RE.sub(r"\1", cleaned).strip()
 
     if not cleaned:
         notes.append("answer was only invalid citations; replaced with refusal")

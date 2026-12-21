@@ -338,7 +338,7 @@ def test_get_embedder_returns_hashing_when_offline() -> None:
 
 
 def test_get_embedder_wraps_gemini_when_enabled() -> None:
-    settings = Settings(gemini_api_key="test-key", embed_dim=64, offline_mode=False)
+    settings = Settings(gemini_api_key="test-key", embed_dim=64, embeddings="gemini")
     embedder = get_embedder(settings)
     assert isinstance(embedder, FallbackEmbedder)
     assert embedder.dim == 64

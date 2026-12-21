@@ -58,14 +58,22 @@ def _resolve(path_str: str) -> Path:
     return path if path.is_absolute() else PROJECT_ROOT / path
 
 
+#: Fast models first: one of them starts a short answer in about a second.
+DEFAULT_MODELS = "gemini-flash-lite-latest,gemini-3.1-flash-lite,gemini-3-flash-preview"
+
+
 @dataclass(frozen=True)
 class Settings:
     """Immutable runtime settings."""
 
     gemini_api_key: str | None = None
-    llm_model: str = "gemini-flash-latest"
+    #: Comma-separated, tried in order: each model has its own free quota.
+    llm_model: str = DEFAULT_MODELS
     embed_model: str = "gemini-embedding-001"
     embed_dim: int = 768
+    #: ``local`` searches with the on-device index even when Gemini writes the
+    #: answers; ``gemini`` spends embedding quota on every upload and question.
+    embeddings: str = "local"
 
     chunk_size_words: int = 220
     chunk_overlap_words: int = 40
@@ -89,6 +97,8 @@ class Settings:
 
     offline_mode: bool = False
     request_timeout: float = 60.0
+    #: The file ``PUT /api/settings`` rewrites so a change survives a restart.
+    env_path: Path = field(default_factory=lambda: PROJECT_ROOT / ".env")
     embed_batch_size: int = 32
     max_question_chars: int = 4000
 
@@ -105,9 +115,10 @@ class Settings:
     def from_env(cls) -> Settings:
         return cls(
             gemini_api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or None,
-            llm_model=_env_str("LLM_MODEL", "gemini-flash-latest"),
+            llm_model=_env_str("LLM_MODEL", DEFAULT_MODELS),
             embed_model=_env_str("EMBED_MODEL", "gemini-embedding-001"),
             embed_dim=_env_int("EMBED_DIM", 768),
+            embeddings=_env_str("EMBEDDINGS", "local").lower(),
             chunk_size_words=_env_int("CHUNK_SIZE_WORDS", 220),
             chunk_overlap_words=_env_int("CHUNK_OVERLAP_WORDS", 40),
             top_k=_env_int("TOP_K", 5),
@@ -127,17 +138,20 @@ class Settings:
             max_extracted_chars=_env_int("MAX_EXTRACTED_CHARS", 8_000_000),
             offline_mode=_env_bool("OFFLINE_MODE", False),
             request_timeout=_env_float("REQUEST_TIMEOUT", 60.0),
+            env_path=_resolve(_env_str("ENV_FILE", ".env")),
             embed_batch_size=_env_int("EMBED_BATCH_SIZE", 32),
             max_question_chars=_env_int("MAX_QUESTION_CHARS", 4000),
         )
 
     def __post_init__(self) -> None:
-        """Reject a chunking configuration that cannot make progress.
+        """Reject an unknown embedder, and chunking that cannot make progress.
 
         ``overlap >= size`` makes the chunker step one word at a time: a 10,000
         word page produced 9,781 chunks (215x the text) before any cap caught
         it. Fail at settings load so a bad env var never reaches the chunker.
         """
+        if self.embeddings not in ("local", "gemini"):
+            raise ValueError(f"EMBEDDINGS must be 'local' or 'gemini', got {self.embeddings!r}")
         if self.chunk_size_words < 1:
             raise ValueError(f"CHUNK_SIZE_WORDS must be positive, got {self.chunk_size_words}")
         if self.chunk_overlap_words >= self.chunk_size_words:

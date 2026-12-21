@@ -43,14 +43,27 @@ every route and fails if a code is emitted that is not documented here.
 
 from __future__ import annotations
 
+import dataclasses
+import ipaddress
 import json
 import logging
 import re
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Response, UploadFile
-from fastapi.responses import StreamingResponse
+import anyio
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    Request,
+    Response,
+    UploadFile,
+)
+from fastapi.responses import FileResponse, StreamingResponse
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from ..models import (
@@ -62,22 +75,36 @@ from ..models import (
     Citation,
     Conversation,
     ConversationListResponse,
+    ConversationRename,
     ConversationSummary,
     DeletedResponse,
+    DocumentChunk,
+    DocumentChunks,
     DocumentList,
     DocumentMeta,
+    DocumentRename,
     ErrorResponse,
     FeedbackRequest,
     FeedbackResponse,
     HealthResponse,
     Message,
+    ModelOption,
     RetrievalDebug,
     SampleRequest,
     SamplesResponse,
+    SearchResponse,
+    SearchResult,
+    SettingsResponse,
+    SettingsUpdate,
+    SuggestionsResponse,
+    TextRequest,
+    UrlRequest,
 )
 from ..rag.guardrails import CITATION_RE
-from ..rag.pipeline import citation_payloads, conversation_title
+from ..rag.pipeline import SNIPPET_CHARS, citation_payloads, conversation_title
+from ..services import settings as settings_service
 from ..services.container import Container, get_container
+from ..services.fetch import fetch_url
 from ..services.ingest import IngestionError, supported_extensions
 
 logger = logging.getLogger(__name__)
@@ -101,8 +128,10 @@ TRAILING_SLASH_DETAIL = (
 )
 ERROR_CODES = {
     400: "bad_request",
+    403: "forbidden",
     404: "not_found",
     405: "method_not_allowed",
+    409: "conflict",
     408: "request_timeout",
     413: "payload_too_large",
     415: "unsupported_media_type",
@@ -110,6 +139,13 @@ ERROR_CODES = {
     500: "internal_error",
     503: "service_unavailable",
 }
+#: Refusal for a settings write that did not come from this machine. The
+#: server may be bound to 0.0.0.0 so the owner can reach it from their phone;
+#: that must not make the API key writable from the network.
+SETTINGS_NOT_LOCAL_DETAIL = (
+    "Settings can only be changed from the machine the server runs on. Open the app at "
+    "http://127.0.0.1 on that machine and try again."
+)
 SSE_HEADERS = {
     "Cache-Control": "no-cache",
     "X-Accel-Buffering": "no",
@@ -179,10 +215,8 @@ def _persist_no_documents(
     """
     if not conversation_id:
         conversation_id = container.store.create_conversation(conversation_title(question))
-    container.store.add_message(conversation_id, "user", question)
-    return conversation_id, container.store.add_message(
-        conversation_id, "assistant", NO_DOCUMENTS_ANSWER
-    )
+    message_id = container.store.add_turn(conversation_id, question, NO_DOCUMENTS_ANSWER)
+    return conversation_id, message_id or ""
 
 
 def _citations(result: Any) -> list[Citation]:
@@ -300,6 +334,41 @@ def _safe_filename(raw: str | None) -> str:
     return raw.replace("\\", "/").split("/")[-1].strip()[:255]
 
 
+async def _ingest(
+    container: Container, data: bytes, filename: str, mime: str | None, title: str | None = None
+) -> DocumentMeta:
+    """Index bytes off the event loop; a document that cannot be read is a 400."""
+    try:
+        document = await run_in_threadpool(
+            container.ingestor.ingest_bytes, data, filename, mime, title=title
+        )
+    except IngestionError as exc:
+        raise ApiError(400, str(exc)) from exc
+    container.invalidate_health()
+    return DocumentMeta.model_validate(document)
+
+
+def _search_snippet(text: str, query: str) -> str:
+    """Up to ``SNIPPET_CHARS`` of ``text`` around the first place ``query`` matches.
+
+    The whole phrase wins over a single word, and a long word over a short one:
+    "the" matches everywhere and says nothing.
+    """
+    text = " ".join(text.split())
+    terms = [query, *sorted(re.findall(r"\w+", query), key=len, reverse=True)]
+    matches = (re.search(rf"\b{re.escape(term)}\b", text, re.IGNORECASE) for term in terms)
+    match = next(filter(None, matches), None)
+    middle = (match.start() + match.end()) // 2 if match else 0
+    start = max(0, min(middle - SNIPPET_CHARS // 2, len(text) - SNIPPET_CHARS))
+    end = start + SNIPPET_CHARS
+    # Whole words only, unless the text has no spaces to cut at.
+    if start:
+        start = text.find(" ", start, middle) + 1 or start
+    if end < len(text):
+        end = max(text.rfind(" ", middle, end), 0) or end
+    return ("..." if start else "") + text[start:end] + ("..." if end < len(text) else "")
+
+
 def _sse(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, default=str)}\n\n"
 
@@ -326,10 +395,15 @@ def health(
     settings = container.settings
     documents = chunks = 0
     db = "ok"
+    index_error = getattr(container, "index_error", "")
     try:
         if not container.store.ping():
             raise RuntimeError("store ping failed")
         documents, chunks = container.health_counts()
+        # The embedder can also change space while running (its provider failed).
+        space = getattr(container.embedder, "space", None)
+        if chunks and not index_error and container.store.vector_space() not in (None, space):
+            index_error = "The search index was built with a different embedding model."
     except Exception:
         logger.exception("health probe could not reach the store")
         db = "error"
@@ -339,14 +413,189 @@ def health(
     return HealthResponse(
         status="ok" if db == "ok" else "degraded",
         version=API_VERSION,
-        llm_model=settings.llm_model,
+        # LLM_MODEL may list several: name the one that answered, or is next.
+        llm_model=str(getattr(container.generator, "model", "") or settings.llm_model),
         embed_model=settings.embed_model,
         embedder=getattr(container.embedder, "name", ""),
         gemini_enabled=settings.gemini_enabled,
         documents=documents,
         chunks=chunks,
         db=db,
+        extensions=sorted(supported_extensions()),
+        generator_degraded=settings.gemini_enabled
+        and bool(getattr(container.generator, "degraded", False)),
+        index_error=index_error,
     )
+
+
+# --------------------------------------------------------------------------- #
+# settings
+# --------------------------------------------------------------------------- #
+def _peer_is_loopback(request: Request) -> bool:
+    """True when the TCP peer is this machine.
+
+    The peer address comes from the socket (``scope["client"]``), never from
+    ``X-Forwarded-For`` or ``X-Real-IP``: those are strings a client types, so
+    trusting them would let anyone on the network write the owner's API key by
+    sending one header. A request with no peer -- a Unix socket, a test
+    transport that sets none -- is not loopback either.
+    """
+    peer = request.scope.get("client")
+    host = (peer[0] if peer else "") or ""
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    # ``::ffff:127.0.0.1`` is loopback arriving on a dual-stack socket, but
+    # ``is_loopback`` is false for the IPv6 form, so unwrap it first.
+    return (getattr(address, "ipv4_mapped", None) or address).is_loopback
+
+
+def require_loopback(request: Request) -> None:
+    """403 unless the request came from this machine."""
+    if not _peer_is_loopback(request):
+        logger.warning(
+            "refused a settings write from %s", (request.scope.get("client") or ("?",))[0]
+        )
+        raise ApiError(403, SETTINGS_NOT_LOCAL_DETAIL)
+
+
+def _gemini_client(request: Request) -> Any:
+    """The HTTP client used to check a key. ``None`` outside the tests.
+
+    The test suite puts an ``httpx.Client`` on a stub transport here so no test
+    can reach Google by accident; production builds one per check and closes it.
+    """
+    return getattr(request.app.state, "gemini_http_client", None)
+
+
+def _settings_payload(container: Container, models: list[str]) -> SettingsResponse:
+    """The frozen settings body. The key is never part of it."""
+    cfg = container.settings
+    chosen = [name.strip() for name in cfg.llm_model.split(",") if name.strip()]
+    configured = set(chosen)
+    # A model the user already chose stays on the list even when Google no longer
+    # offers it, so the picker never drops their own setting. An empty list means
+    # we could not ask Google at all, and that stays empty.
+    offered = [*models, *(name for name in chosen if name not in models)] if models else []
+    return SettingsResponse(
+        gemini_key_set=bool(cfg.gemini_api_key),
+        gemini_key_hint=settings_service.key_hint(cfg.gemini_api_key),
+        offline_mode=cfg.offline_mode,
+        llm_model=cfg.llm_model,
+        embeddings=cfg.embeddings,  # type: ignore[arg-type]
+        models=[ModelOption(name=name, selected=name in configured) for name in offered],
+        writable=settings_service.env_writable(cfg.env_path),
+        # Everything here is applied to the running process before the response
+        # is written, so there is never anything to restart for.
+        needs_restart=False,
+    )
+
+
+def _available_models(request: Request, container: Container) -> list[str]:
+    """Models the configured key may use, cached; ``[]`` when we cannot know."""
+    cfg = container.settings
+    if not cfg.gemini_enabled:
+        return []
+    return settings_service.models_for(
+        cfg.gemini_api_key,
+        timeout=min(cfg.request_timeout, settings_service.KEY_CHECK_TIMEOUT),
+        client=_gemini_client(request),
+    )
+
+
+@router.get("/settings", response_model=SettingsResponse, summary="Read owner settings")
+def read_settings(
+    request: Request,
+    container: Container = Depends(get_container),
+) -> SettingsResponse:
+    return _settings_payload(container, _available_models(request, container))
+
+
+@router.put(
+    "/settings",
+    response_model=SettingsResponse,
+    summary="Change owner settings",
+    dependencies=[Depends(require_loopback)],
+    responses={
+        400: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+    },
+)
+def update_settings(
+    request: Request,
+    payload: SettingsUpdate,
+    container: Container = Depends(get_container),
+) -> SettingsResponse:
+    """Validate, persist, then apply -- in that order, so a bad value changes nothing.
+
+    The key is checked against Google before anything is written: a rejected
+    key leaves both ``.env`` and the running process exactly as they were.
+    """
+    current = container.settings
+    changes: dict[str, Any] = {}
+    env_updates: dict[str, str] = {}
+    key = ""
+    checked_models: list[str] | None = None
+
+    try:
+        if payload.gemini_api_key is not None:
+            key = settings_service.normalise_key(payload.gemini_api_key)
+            changes["gemini_api_key"] = key or None
+            env_updates["GEMINI_API_KEY"] = key
+        if payload.offline_mode is not None:
+            changes["offline_mode"] = payload.offline_mode
+            env_updates["OFFLINE_MODE"] = "true" if payload.offline_mode else "false"
+        if payload.llm_model is not None:
+            models = settings_service.normalise_model_list(payload.llm_model)
+            changes["llm_model"] = models
+            env_updates["LLM_MODEL"] = models
+        if payload.embeddings is not None:
+            changes["embeddings"] = payload.embeddings
+            env_updates["EMBEDDINGS"] = payload.embeddings
+
+        if not changes:
+            return _settings_payload(container, _available_models(request, container))
+
+        # Build the new settings first: ``Settings.__post_init__`` rejects a
+        # combination the rest of the app cannot run with.
+        try:
+            new_settings = dataclasses.replace(current, **changes)
+        except ValueError as exc:
+            raise ApiError(400, str(exc)) from None
+
+        # Then the provider check: one request, whenever a key was given. It
+        # runs even when the same request turns offline mode on -- typing a key
+        # is a request to find out whether it works, and a key that is never
+        # checked would sit there until the owner went online and got a
+        # refusal instead of an answer.
+        if key:
+            checked_models = settings_service.list_models(
+                key,
+                timeout=min(current.request_timeout, settings_service.KEY_CHECK_TIMEOUT),
+                client=_gemini_client(request),
+            )
+
+        if not settings_service.env_writable(current.env_path):
+            raise ApiError(
+                409,
+                f"{current.env_path.name} cannot be written, so the change would be lost on "
+                "the next restart. Fix the file's permissions and try again.",
+            )
+        settings_service.write_env(current.env_path, env_updates)
+    except settings_service.SettingsError as exc:
+        raise ApiError(exc.status_code, exc.detail) from None
+
+    if payload.gemini_api_key is not None and current.gemini_api_key:
+        # The replaced key's model list is no longer the answer to this
+        # question. Only that key's entry: ``forget_models()`` with nothing
+        # would also drop the list just fetched for the new one.
+        settings_service.forget_models(current.gemini_api_key)
+    settings_service.apply_runtime_settings(container, new_settings)
+    if checked_models is None:
+        checked_models = _available_models(request, container)
+    return _settings_payload(container, checked_models)
 
 
 # --------------------------------------------------------------------------- #
@@ -401,14 +650,50 @@ async def upload_document(
     if len(data) > limit:
         raise ApiError(413, f"The file is too large. The limit is {container.settings.max_upload_mb} MB.")
 
+    return await _ingest(container, data, filename, file.content_type)
+
+
+@router.post(
+    "/documents/text",
+    response_model=DocumentMeta,
+    status_code=201,
+    summary="Index pasted text",
+    responses={
+        400: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    },
+)
+async def add_text(
+    payload: TextRequest, container: Container = Depends(get_container)
+) -> DocumentMeta:
+    text = payload.text.strip()
+    if not text:
+        raise ApiError(400, "The text must not be blank.")
+    title = (payload.title or "").strip() or " ".join(text.splitlines()[0].split())[:120]
+    name = re.sub(r"[^\w -]+", " ", title)[:80].strip() or "Pasted text"
+    return await _ingest(container, text.encode(), f"{name}.txt", "text/plain", title)
+
+
+@router.post(
+    "/documents/url",
+    response_model=DocumentMeta,
+    status_code=201,
+    summary="Import a public web page, PDF or text file",
+    responses={
+        400: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    },
+)
+async def add_url(
+    payload: UrlRequest, container: Container = Depends(get_container)
+) -> DocumentMeta:
     try:
-        document = await run_in_threadpool(
-            container.ingestor.ingest_bytes, data, filename, file.content_type
-        )
+        page = await fetch_url(payload.url, container.settings.max_upload_bytes)
     except IngestionError as exc:
         raise ApiError(400, str(exc)) from exc
-    container.invalidate_health()
-    return DocumentMeta.model_validate(document)
+    return await _ingest(container, page.data, page.filename, page.mime)
 
 
 @router.post(
@@ -437,6 +722,83 @@ def list_samples(container: Container = Depends(get_container)) -> SamplesRespon
     )
 
 
+@router.patch(
+    "/documents/{document_id}",
+    response_model=DocumentMeta,
+    summary="Rename a document",
+    responses={
+        404: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    },
+)
+def rename_document(
+    document_id: str,
+    payload: DocumentRename,
+    container: Container = Depends(get_container),
+) -> DocumentMeta:
+    renamed = container.store.rename_document(document_id, payload.title)
+    document = container.store.get_document(document_id) if renamed else None
+    if document is None:
+        raise ApiError(404, "Document not found.")
+    return DocumentMeta.model_validate(document)
+
+
+@router.get(
+    "/documents/{document_id}/file",
+    response_class=FileResponse,
+    summary="Download the original file",
+    responses={404: {"model": ErrorResponse}},
+)
+def document_file(
+    document_id: str,
+    container: Container = Depends(get_container),
+) -> FileResponse:
+    document = container.store.get_document(document_id)
+    path = container.store.document_file(document_id)
+    if document is None or path is None:
+        raise ApiError(404, "The original file is not available.")
+    # An uploaded HTML page must never run as one of ours: always a download,
+    # never a type the browser would render.
+    return FileResponse(
+        path,
+        media_type="application/octet-stream",
+        filename=document["filename"],
+        headers={"X-Content-Type-Options": "nosniff"},
+    )
+
+
+@router.get(
+    "/search",
+    response_model=SearchResponse,
+    summary="Find passages by their words",
+    responses={422: {"model": ErrorResponse}},
+)
+def search_passages(
+    q: str = Query(..., min_length=1, max_length=200, description="Words to look for."),
+    document_ids: list[str] | None = Query(None, max_length=50, description="Limit to these."),
+    limit: int = Query(20, ge=1, le=100, description="How many passages to return."),
+    container: Container = Depends(get_container),
+) -> SearchResponse:
+    q = q.strip()
+    if not q:
+        raise ApiError(422, "Enter a word to search for.")
+    hits = container.store.keyword_search(q, top_k=limit, document_ids=document_ids)
+    return SearchResponse(
+        results=[
+            SearchResult(
+                chunk_id=hit.chunk_id,
+                document_id=hit.document_id,
+                document_title=hit.document_title,
+                page=hit.page,
+                heading=hit.heading,
+                snippet=_search_snippet(hit.text, q),
+            )
+            for hit in hits
+        ]
+    )
+
+
 @router.delete(
     "/documents/{document_id}",
     response_model=DeletedResponse,
@@ -451,6 +813,62 @@ def delete_document(
         raise ApiError(404, "Document not found.")
     container.invalidate_health()
     return DeletedResponse(deleted=True)
+
+
+@router.get(
+    "/documents/{document_id}/chunks",
+    response_model=DocumentChunks,
+    summary="Read a document's passages, one page at a time",
+    responses={404: {"model": ErrorResponse}, 422: {"model": ErrorResponse}},
+)
+def document_chunks(
+    document_id: str,
+    offset: int = Query(0, ge=0, description="How many passages to skip from the start."),
+    limit: int = Query(20, ge=1, le=100, description="How many passages to return."),
+    around: str | None = Query(
+        None, description="A chunk id: return the page that contains it (overrides offset)."
+    ),
+    container: Container = Depends(get_container),
+) -> DocumentChunks:
+    document = container.store.get_document(document_id)
+    if document is None:
+        raise ApiError(404, "Document not found.")
+    if around is not None:
+        position = container.store.chunk_position(document_id, around)
+        if position is None:
+            raise ApiError(404, "Passage not found in this document.")
+        offset = position // limit * limit
+    total = document["chunk_count"]
+    # Past the end there is nothing to read, and SQLite cannot bind an offset over 64 bits.
+    rows = container.store.chunk_page(document_id, offset, limit) if offset < total else []
+    return DocumentChunks(
+        document=DocumentMeta.model_validate(document),
+        chunks=[DocumentChunk.model_validate(row) for row in rows],
+        total=total,
+        offset=offset,
+        limit=limit,
+        has_more=offset + len(rows) < total,
+    )
+
+
+@router.get(
+    "/documents/{document_id}/suggestions",
+    response_model=SuggestionsResponse,
+    summary="Questions worth asking about a document",
+    responses={404: {"model": ErrorResponse}},
+)
+def document_suggestions(
+    document_id: str,
+    container: Container = Depends(get_container),
+) -> SuggestionsResponse:
+    document = container.store.get_document(document_id)
+    if document is None:
+        raise ApiError(404, "Document not found.")
+
+    from ..rag.overview import suggest_questions
+
+    chunks = container.store.all_chunks([document_id])
+    return SuggestionsResponse(suggestions=suggest_questions(document["title"], chunks)[:4])
 
 
 # --------------------------------------------------------------------------- #
@@ -521,6 +939,15 @@ async def chat(
     return await run_in_threadpool(_chat, container, payload)
 
 
+def _close_events(events: Any) -> None:
+    """Close the pipeline generator, waiting out a step still running elsewhere."""
+    while getattr(events, "gi_running", False):
+        time.sleep(0.02)
+    close = getattr(events, "close", None)
+    if close is not None:
+        close()
+
+
 async def _sse_stream(
     container: Container, payload: ChatRequest, conversation_id: str | None, question: str
 ) -> AsyncIterator[str]:
@@ -541,16 +968,19 @@ async def _sse_stream(
     seen_done = False
     try:
         if await run_in_threadpool(_nothing_indexed, container, payload.document_ids):
-            seen_citations = True
-            yield _sse(_citations_frame([]))
+            # Saved before the first frame, so a reader who leaves keeps the turn.
             try:
                 conversation_id, message_id = await run_in_threadpool(
                     _persist_no_documents, container, conversation_id, question
                 )
             except Exception:
                 logger.exception("could not persist the no-documents refusal")
+                seen_citations = True
+                yield _sse(_citations_frame([]))
                 yield _sse({"type": "error", "detail": STREAM_ERROR_DETAIL})
             else:
+                seen_citations = True
+                yield _sse(_citations_frame([]))
                 streamed.append(NO_DOCUMENTS_ANSWER)
                 yield _sse({"type": "token", "text": NO_DOCUMENTS_ANSWER})
                 seen_done = True
@@ -596,7 +1026,10 @@ async def _sse_stream(
                         event["citations_scope"] = CITATIONS_SCOPE_CITED
                     yield _sse(event)
             finally:
-                events.close()
+                # Closing an unfinished stream saves the turn. Shielded, because
+                # a disconnect arrives as a cancellation, and off the event loop.
+                with anyio.CancelScope(shield=True):
+                    await run_in_threadpool(_close_events, events)
     except Exception:
         logger.exception("chat stream failed for conversation %s", conversation_id)
         # A failure after the pipeline's own ``done`` is not worth a second
@@ -706,6 +1139,48 @@ def get_conversation(
     if conversation.get("created_at"):
         payload["created_at"] = conversation["created_at"]
     return Conversation.model_validate(payload)
+
+
+@router.patch(
+    "/conversations/{conversation_id}",
+    response_model=ConversationSummary,
+    summary="Rename a conversation",
+    responses={
+        404: {"model": ErrorResponse},
+        413: {"model": ErrorResponse},
+        422: {"model": ErrorResponse},
+    },
+)
+def rename_conversation(
+    conversation_id: str,
+    payload: ConversationRename,
+    container: Container = Depends(get_container),
+) -> ConversationSummary:
+    renamed = container.store.touch_conversation_title(conversation_id, payload.title)
+    conversation = container.store.get_conversation(conversation_id) if renamed else None
+    if conversation is None:
+        raise ApiError(404, "Conversation not found.")
+    return ConversationSummary(
+        id=conversation["id"],
+        title=conversation["title"],
+        created_at=conversation["created_at"],
+        message_count=len(conversation["messages"]),
+    )
+
+
+@router.delete(
+    "/conversations/{conversation_id}",
+    response_model=DeletedResponse,
+    summary="Delete a conversation, its messages and their feedback",
+    responses={404: {"model": ErrorResponse}},
+)
+def delete_conversation(
+    conversation_id: str,
+    container: Container = Depends(get_container),
+) -> DeletedResponse:
+    if not container.store.delete_conversation(conversation_id):
+        raise ApiError(404, "Conversation not found.")
+    return DeletedResponse(deleted=True)
 
 
 @router.post(

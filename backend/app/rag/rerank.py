@@ -24,15 +24,12 @@ No model download, no network, ~microseconds per candidate.
 
 from __future__ import annotations
 
-import re
-
-from .types import RetrievedChunk
+from .types import WORD_RE, RetrievedChunk
 
 __all__ = ["coverage", "rerank"]
 
 #: A token is a run of letters/digits. Punctuation is not a token, so ``Q4.``
 #: and ``Q4`` are the same term.
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
 #: Tokens longer than this are always kept (``{3,}`` was the old rule).
 SHORT_TOKEN_MAX = 2
 
@@ -70,7 +67,7 @@ def _terms(text: str, *, short_terms: set[str] | frozenset[str] = frozenset()) -
     that spells "5G" as "5g" still matches a question that wrote "5G".
     """
     terms: set[str] = set()
-    for raw in _TOKEN_RE.findall(text):
+    for raw in WORD_RE.findall(text):
         word = raw.lower()
         if word in STOPWORDS:
             continue
