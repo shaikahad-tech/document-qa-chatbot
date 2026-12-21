@@ -176,10 +176,19 @@ def _build_ingest_pool() -> concurrent.futures.ProcessPoolExecutor | None:
             context = multiprocessing.get_context(method)
         except ValueError:  # pragma: no cover - platforms without it
             continue
-        return concurrent.futures.ProcessPoolExecutor(
-            max_workers=INGEST_WORKERS, mp_context=context
-        )
-    logger.warning("no process start method available: ingest stays on the threadpool")
+        try:
+            return concurrent.futures.ProcessPoolExecutor(
+                max_workers=INGEST_WORKERS, mp_context=context
+            )
+        except (OSError, NotImplementedError) as exc:
+            # A start method can exist and still be unusable. Serverless hosts
+            # mount no /dev/shm, so POSIX semaphores are not implemented and
+            # building the pool's queue fails with errno 38 - which used to
+            # take the whole application down at startup, before it served a
+            # single request. Ingest on the threadpool is the right answer
+            # there: one request, one worker, nothing to parallelise.
+            logger.info("the %s start method is not usable here: %s", method, exc)
+    logger.warning("no usable process start method: ingest stays on the threadpool")
     return None
 
 
