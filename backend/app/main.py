@@ -280,7 +280,7 @@ def _lifespan(app_settings: Settings):
                 logger.critical(
                     "the application container could not be built "
                     "(db=%s offline=%s); refusing to start",
-                    app_settings.db_path,
+                    app_settings.store_label,
                     app_settings.offline_mode,
                     exc_info=True,
                 )
@@ -303,7 +303,7 @@ def _lifespan(app_settings: Settings):
         logger.info(
             "startup complete (offline=%s db=%s)",
             app_settings.offline_mode,
-            app_settings.db_path,
+            app_settings.store_label,
         )
         try:
             yield

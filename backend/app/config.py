@@ -6,6 +6,7 @@ CI and production. `.env` is loaded if present (never committed).
 
 from __future__ import annotations
 
+import contextlib
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -53,9 +54,16 @@ def _env_bool(name: str, default: bool) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+#: Schemes that name a managed database rather than a file on disk.
+_PG_SCHEMES = ("postgres://", "postgresql://")
+
+
 def _resolve(path_str: str) -> Path:
     path = Path(path_str)
     return path if path.is_absolute() else PROJECT_ROOT / path
+
+
+
 
 
 #: Fast models first: one of them starts a short answer in about a second.
@@ -90,6 +98,9 @@ class Settings:
 
     db_path: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "docqa.sqlite3")
     upload_dir: Path = field(default_factory=lambda: PROJECT_ROOT / "data" / "uploads")
+    #: A managed Postgres, used instead of ``db_path`` when set. Serverless
+    #: hosts have no writable disk, so a SQLite file cannot live there.
+    database_url: str = ""
     max_upload_mb: int = 10
     max_chunks_per_document: int = 4000
     max_extracted_chars: int = 8_000_000
@@ -130,6 +141,7 @@ class Settings:
             port=_env_int("PORT", 8000),
             log_level=_env_str("LOG_LEVEL", "INFO").upper(),
             db_path=_resolve(_env_str("DB_PATH", "data/docqa.sqlite3")),
+            database_url=_env_str("DATABASE_URL", ""),
             upload_dir=_resolve(_env_str("UPLOAD_DIR", "data/uploads")),
             max_upload_mb=_env_int("MAX_UPLOAD_MB", 10),
             max_chunks_per_document=_env_int("MAX_CHUNKS_PER_DOCUMENT", 4000),
@@ -160,7 +172,37 @@ class Settings:
         if self.chunk_overlap_words < 0:
             raise ValueError(f"CHUNK_OVERLAP_WORDS must not be negative, got {self.chunk_overlap_words}")
 
+    @property
+    def uses_postgres(self) -> bool:
+        """Whether the store runs on a managed server rather than a local file."""
+        return self.database_url.startswith(_PG_SCHEMES)
+
+    @property
+    def store_label(self) -> str:
+        """The store's location for a log line, with any password removed.
+
+        A connection string carries credentials, and startup lines end up in
+        hosting dashboards and bug reports.
+        """
+        if not self.uses_postgres:
+            return str(self.db_path)
+        scheme, _, rest = self.database_url.partition("://")
+        host = rest.rpartition("@")[2] if "@" in rest else rest
+        return f"{scheme}://{host}"
+
+    @property
+    def store_location(self) -> str:
+        """What to hand :class:`VectorStore`: a connection string or a file path."""
+        return self.database_url or str(self.db_path)
+
     def ensure_dirs(self) -> None:
+        if self.uses_postgres:
+            # A managed database has no parent directory, and a serverless host
+            # has no writable disk: uploads live in the database there, so a
+            # failure to make the directory is not fatal.
+            with contextlib.suppress(OSError):
+                self.upload_dir.mkdir(parents=True, exist_ok=True)
+            return
         for directory in (self.db_path.parent, self.upload_dir):
             directory.mkdir(parents=True, exist_ok=True)
 

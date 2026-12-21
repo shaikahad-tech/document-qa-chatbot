@@ -15,7 +15,6 @@ COPY scripts ./scripts
 # The evaluation harness needs its golden sets; without eval/ the documented
 # `python scripts/eval_rag.py --offline` fails inside the image.
 COPY eval ./eval
-COPY data/samples ./data/samples
 
 # uid 10001. A bind mount of the host's data/ is NOT writable by this user, so
 # docs/RUNBOOK.md §6 runs the container with --user "$(id -u):$(id -g)".

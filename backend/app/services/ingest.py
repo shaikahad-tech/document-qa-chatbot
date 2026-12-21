@@ -331,6 +331,10 @@ class Ingestor:
         Read-only: the store owns the schema and its connection, and a startup
         sweep must never be able to write to the database.
         """
+        if getattr(self.store, "is_postgres", False):
+            # Nothing to sweep: a managed database host keeps no uploads of its
+            # own on this disk, and the sweep must never touch another process's.
+            return set()
         db_path = Path(self.settings.db_path)
         if not db_path.is_file():
             return None
@@ -435,7 +439,7 @@ class Ingestor:
                 "The document could not be indexed: the search index was built with a different "
                 "embedding model. Restart the app to rebuild it."
             ) from exc
-        except sqlite3.IntegrityError:
+        except self.store.integrity_error:
             # Another thread inserted the same sha256 between our lookup and our
             # insert: the partial unique index caught it, so this upload is a
             # duplicate and the winner's row is the answer.

@@ -126,7 +126,7 @@ def build_graph(settings):
     from app.rag.store import VectorStore
     from app.services.ingest import Ingestor
 
-    store = VectorStore(settings.db_path)
+    store = VectorStore(settings.store_location)
     store.init_schema()
     embedder = get_embedder(settings)
     retriever = Retriever(embedder, store, settings)

@@ -82,7 +82,7 @@ def _worker_ingestor(settings: Settings) -> Any:
         from ..rag.store import VectorStore
         from .ingest import Ingestor
 
-        store = VectorStore(settings.db_path)
+        store = VectorStore(settings.store_location)
         store.init_schema()
         _WORKER_STORE = store
         _WORKER_INGESTOR = Ingestor(
@@ -304,7 +304,7 @@ def build_container(settings: Settings | None = None) -> Container:
     from ..rag.store import VectorStore
     from ..services.ingest import Ingestor
 
-    store = VectorStore(cfg.db_path)
+    store = VectorStore(cfg.store_location)
     store.init_schema()
 
     embedding_cfg, embedder, index_error = _aligned_embedder(cfg, store)

@@ -115,3 +115,51 @@ The image runs as a non-root user, keeps `data/` on a volume so documents surviv
 and has a `HEALTHCHECK` against `/api/health` (verified: the health command exits 0 against a
 running server). `docker build` and `docker run` themselves could not be executed in the
 environment that produced this document — no Docker daemon — so the build is unverified.
+
+## 10 Deploying to Vercel with Neon Postgres
+
+A Vercel function has no writable disk, so the SQLite file and the uploads
+directory cannot live there. `DATABASE_URL` switches the store onto a managed
+Postgres instead; everything that matters — documents, chunks, vectors, chats
+and feedback — is in that database and survives every cold start.
+
+What does **not** survive: the original uploaded file. It is written to `/tmp`,
+which is per-instance, so the "Download the original" link disappears once the
+instance that received the upload is recycled. Answers, citations and the
+reader are unaffected, because they read chunk text from Postgres.
+
+### Steps
+
+1. **Create a Neon project** and copy its pooled connection string. It looks
+   like `postgresql://user:password@ep-x-y.region.aws.neon.tech/neondb?sslmode=require`.
+2. **Sign in to Vercel** (`npx vercel login`) and link the repository
+   (`npx vercel link`).
+3. **Set the environment variables** on the Vercel project:
+
+   ```
+   npx vercel env add DATABASE_URL production   # the Neon string
+   npx vercel env add GEMINI_API_KEY production # from aistudio.google.com/apikey
+   ```
+
+4. **Deploy**: `npx vercel deploy --prod`.
+
+The schema creates itself on first boot — `VectorStore.init_schema` is
+idempotent and runs on every start, so there is no migration step.
+
+### Checking the port locally
+
+The Postgres path has its own tests, skipped unless a server is named:
+
+```
+docker run -d --name docqa-pg -e POSTGRES_PASSWORD=dev \
+    -e POSTGRES_DB=docqa -p 55432:5432 postgres:16-alpine
+TEST_DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/docqa \
+    python -m pytest backend/tests/test_store_postgres.py
+```
+
+To run the whole app against it:
+
+```
+DATABASE_URL=postgresql://postgres:dev@127.0.0.1:55432/docqa \
+    python -m uvicorn backend.app.main:app --port 8001
+```
